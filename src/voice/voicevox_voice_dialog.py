@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 from typing import Callable, Optional
 
+from src.ui import studio_theme as studio
 from src.utils.i18n import _
 from src.voice.voicevox_client import (
     fetch_speakers,
@@ -57,6 +58,26 @@ def _save_last_style_id(style_id: int) -> None:
 
 # 左侧列表大头照尺寸（上中部裁剪），稍大以增加行距
 LIST_ICON_SIZE = (44, 44)
+
+
+def _configure_voice_styles(dialog):
+    """音色列表和模式页签只使用此对话框的样式，保留编辑器的高 DPI 行高。"""
+    style = ttk.Style(dialog)
+    row_height = dialog.winfo_pixels(style.lookup("Treeview", "rowheight") or 0)
+    style.configure("VoiceVox.Treeview", background=studio.SURFACE, fieldbackground=studio.SURFACE,
+                    foreground=studio.TEXT, rowheight=max(LIST_ICON_SIZE[1], row_height))
+    style.map("VoiceVox.Treeview", background=[("selected", studio.ACTIVE)],
+              foreground=[("selected", studio.MINT)])
+    style.configure("VoiceVox.Treeview.Heading", background=studio.PANEL, foreground=studio.TEXT,
+                    bordercolor=studio.EDGE, lightcolor=studio.EDGE, darkcolor=studio.EDGE)
+    style.map("VoiceVox.Treeview.Heading", background=[("active", studio.HOVER)])
+    style.configure("VoiceVox.TNotebook", background=studio.PANEL, bordercolor=studio.EDGE,
+                    lightcolor=studio.EDGE, darkcolor=studio.EDGE)
+    style.configure("VoiceVox.TNotebook.Tab", background=studio.NAV, foreground=studio.MUTED,
+                    bordercolor=studio.EDGE, lightcolor=studio.EDGE, darkcolor=studio.EDGE)
+    style.map("VoiceVox.TNotebook.Tab",
+              background=[("selected", studio.ACTIVE), ("active", studio.HOVER)],
+              foreground=[("selected", studio.MINT), ("active", studio.TEXT)])
 
 
 def _safe_ui(dlg, func):
@@ -129,7 +150,7 @@ def _load_background_portrait(data: str, is_url: bool, canvas_size: tuple[int, i
     """加载全身照作为背景，等比缩放完整展示（contain，确保全身可见）"""
     try:
         from PIL import Image, ImageTk
-        img = Image.open(io.BytesIO(_img_data_from_source(data, is_url))).convert("RGB")
+        img = Image.open(io.BytesIO(_img_data_from_source(data, is_url))).convert("RGBA")
         cw, ch = canvas_size
         if cw < 10 or ch < 10:
             cw, ch = 350, 480
@@ -190,8 +211,13 @@ class VoiceVoxVoiceDialog(tk.Toplevel):
         self.get_score_callback = get_score_callback
         self.get_current_file_callback = get_current_file_callback
         self.title(_("VOICEVOX 音色选择"))
-        self.geometry("1050x820")
+        scale = studio.display_scale(self)
+        width = min(round(880 * scale), round(self.winfo_screenwidth() * .95))
+        height = min(round(670 * scale), round(self.winfo_screenheight() * .86))
+        self.geometry(f"{width}x{height}")
         self.transient(parent)
+        self.configure(bg=studio.PANEL)
+        _configure_voice_styles(self)
 
         self.speakers_data: list[dict] = []
         self.singers_data: list[dict] = []
@@ -205,30 +231,28 @@ class VoiceVoxVoiceDialog(tk.Toplevel):
         main = ttk.Frame(self, padding=10)
         main.pack(fill=tk.BOTH, expand=True)
 
-        self._mode_label = ttk.Label(main, text="", font=("", 9), foreground="gray")
+        self._mode_label = ttk.Label(main, text="", font=("", 9), foreground=studio.MUTED)
         self._mode_label.pack(anchor=tk.W)
         ttk.Label(main, text=_("左侧点击音色即试听（TTS 模式为对话试听，歌唱模式用于歌词合成）")).pack(anchor=tk.W)
 
         paned = ttk.PanedWindow(main, orient=tk.HORIZONTAL)
-        paned.pack(fill=tk.BOTH, expand=True, pady=5)
 
         # 左侧：TTS / 歌唱 两个 tab
         left_frame = ttk.LabelFrame(paned, text=_("音色"), padding=5)
         paned.add(left_frame, weight=1)
-        self._notebook = ttk.Notebook(left_frame)
+        self._notebook = ttk.Notebook(left_frame, style="VoiceVox.TNotebook")
         self._notebook.pack(fill=tk.BOTH, expand=True)
-        _style = ttk.Style()
-        _style.configure("Treeview", rowheight=44)
 
         def _make_tree(parent: ttk.Frame, mode: str) -> ttk.Treeview:
             f = ttk.Frame(parent)
             f.pack(fill=tk.BOTH, expand=True)
-            tree = ttk.Treeview(f, height=12, show="tree headings", columns=("name", "extra"), selectmode="browse")
+            tree = ttk.Treeview(f, height=12, show="tree headings", columns=("name", "extra"),
+                                selectmode="browse", style="VoiceVox.Treeview")
             tree.heading("#0", text="")
             tree.heading("name", text=_("角色 - 风格"))
             tree.heading("extra", text="")
             tree.column("#0", width=50, minwidth=50)
-            tree.column("name", width=160, minwidth=100)
+            tree.column("name", width=round(160 * scale), minwidth=100)
             tree.column("extra", width=44, minwidth=44)
             scroll = ttk.Scrollbar(f, orient=tk.VERTICAL, command=tree.yview)
             tree.configure(yscrollcommand=scroll.set)
@@ -250,17 +274,21 @@ class VoiceVoxVoiceDialog(tk.Toplevel):
         paned.add(right_frame, weight=3)
         self._id_label = ttk.Label(right_frame, text=_("ID: —"), font=("", 11))
         self._id_label.place(relx=1.0, rely=0, anchor=tk.NE, x=-8, y=4)
-        self._right_canvas = tk.Canvas(right_frame, bg="#e0e0e0", highlightthickness=0)
+        self._right_canvas = tk.Canvas(right_frame, bg=studio.NAV, highlightthickness=0)
         self._right_canvas.pack(fill=tk.BOTH, expand=True)
-        text_container = tk.Frame(right_frame, bg="#f8f8f8")
+        self._id_label.lift()
+        text_container = tk.Frame(right_frame, bg=studio.SURFACE)
         text_container.place(relx=0.02, rely=0.68, relwidth=0.96, relheight=0.30)
         self.legal_text = scrolledtext.ScrolledText(
-            text_container, wrap=tk.WORD, font=("", 10), state=tk.DISABLED, bg="#fafafa"
+            text_container, wrap=tk.WORD, font=("", 10), state=tk.DISABLED,
+            bg=studio.SURFACE, fg=studio.TEXT, selectbackground=studio.ACTIVE,
+            selectforeground=studio.MINT, highlightbackground=studio.EDGE, highlightcolor=studio.MINT,
         )
+        self.legal_text.vbar.configure(bg=studio.EDGE, activebackground=studio.MUTED,
+                                       troughcolor=studio.NAV, highlightbackground=studio.EDGE)
         self.legal_text.pack(fill=tk.BOTH, expand=True)
 
         btn_frame = ttk.Frame(main)
-        btn_frame.pack(fill=tk.X, pady=(10, 0))
         ttk.Button(btn_frame, text=_("复制 TTS 命令"), command=self._copy_tts_cmd).pack(side=tk.LEFT, padx=(0, 5))
         ttk.Button(btn_frame, text=_("复制 歌词命令"), command=self._copy_lyrics_cmd).pack(side=tk.LEFT, padx=(0, 5))
         if get_score_callback:
@@ -269,7 +297,10 @@ class VoiceVoxVoiceDialog(tk.Toplevel):
         ttk.Button(btn_frame, text=_("关闭"), command=self.destroy).pack(side=tk.RIGHT)
 
         self._status = ttk.Label(main, text="")
-        self._status.pack(anchor=tk.W, pady=(5, 0))
+        # Reserve the controls before the panes request their preferred height.
+        self._status.pack(side=tk.BOTTOM, anchor=tk.W, pady=(5, 0))
+        btn_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        paned.pack(fill=tk.BOTH, expand=True, pady=5)
 
         self._load_speakers()
 
@@ -302,8 +333,8 @@ class VoiceVoxVoiceDialog(tk.Toplevel):
         self.tree_tts.delete(*self.tree_tts.get_children())
         self.tree_sing.delete(*self.tree_sing.get_children())
         is_core = get_effective_voicevox_mode() == "core"
-        self.tree_tts.tag_configure("unavailable", foreground="gray")
-        self.tree_sing.tag_configure("unavailable", foreground="gray")
+        self.tree_tts.tag_configure("unavailable", foreground=studio.MUTED)
+        self.tree_sing.tag_configure("unavailable", foreground=studio.MUTED)
         total = 0
 
         def _add_row(tree: ttk.Treeview, mode: str, sp: dict, st: dict, for_talk: bool, sing_col: str) -> None:
@@ -595,8 +626,8 @@ class VoiceVoxVoiceDialog(tk.Toplevel):
             messagebox.showinfo(_("复制"), _("请先选择音色（歌唱模式下选歌唱音色）"))
             return
         style_id, _n, _u, _a, _r = self.voice_map[key]
-        # \lyrics{字/字}{part_index}{voice_id}{melody}  melody: 0=第一音旋律 1=第二音旋律
-        cmd = f"\\lyrics{{字/字}}{{0}}{{{style_id}}}{{0}}"
+        # \lyrics{字/字}{part_index}{voice_id}{melody}{volume}
+        cmd = f"\\lyrics{{字/字}}{{0}}{{{style_id}}}{{0}}{{60}}"
         self.clipboard_clear()
         self.clipboard_append(cmd)
         self._status.config(text=_("已复制: {cmd}").format(cmd=cmd))

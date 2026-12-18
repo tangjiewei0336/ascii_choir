@@ -1,265 +1,250 @@
-"""
-小节高亮与预览：根据光标位置检测所在小节，支持多声部同时高亮。
-"""
+"""小节高亮与预览。时间取自播放器，字符位置取自用户编辑的谱面。"""
+from bisect import bisect_right
+from functools import lru_cache
 import re
+from typing import NamedTuple
 
-from src.core.parser import _parse_global, _split_sections, parse
-from src.core.scheduler import schedule_segments
+from src.core.parser import (
+    _extract_and_expand_defines_with_mapping, _extract_lyrics, _parse_global, _split_sections,
+    _strip_comments, parse, ParsedScore,
+)
+from src.core.scheduler import bar_intervals, schedule_segments
+from src.core.validator import _build_stripped_to_raw_mapping
 
 
 def _pipe_positions_at_depth_zero(line: str) -> list[int]:
-    """
-    返回 line 中作为小节边界的 | 位置列表。
-    仅按方括号 [ ] 计深度：记号作用域 [8vb](|bar1|bar2|) 内的 | 仍为小节线；
-    圆括号 ( ) 用于和弦等，其内无 |，故不参与深度判断。
-    """
-    positions: list[int] = []
-    depth_bracket = 0
+    """作用域圆括号内的 | 仍为小节线，方括号内的 | 不计。"""
+    positions = []
+    depth = 0
     for i, c in enumerate(line):
         if c == "[":
-            depth_bracket += 1
+            depth += 1
         elif c == "]":
-            depth_bracket -= 1
-        elif c == "|" and depth_bracket == 0:
+            depth -= 1
+        elif c == "|" and depth == 0:
             positions.append(i)
     return positions
 
 
-# TTS 时长估算：约 0.25 秒/字符（中文/日文）
-_TTS_SEC_PER_CHAR = 0.12
+class _VoiceLine(NamedTuple):
+    start: int
+    end: int
+    pipes: tuple[int, ...]  # 原文中的绝对位置，含行尾小节线或虚拟终点
+
+    def span(self, start: int) -> tuple[int, int]:
+        i = bisect_right(self.pipes, start)
+        end = self.pipes[i] if i < len(self.pipes) else self.end
+        return start, end
 
 
-def build_playback_timeline(content: str) -> list[tuple[float, float, float, int, int, list[int]]] | None:
-    """
-    解析并调度，构建播放时间轴。考虑篇章间 TTS 时长。
-    返回 [(t, tts_dur, music_dur, content_start, content_end, pipes), ...]，失败返回 None。
-    用最后一声部，确保多声部时滚动能显示全部；pipes 用于按小节均分时长。
-    """
+def _boundaries(line: str) -> list[int]:
+    pipes = _pipe_positions_at_depth_zero(line)
+    # A leading or trailing bar line is optional. Ignore tag-only prefixes,
+    # outer octave scopes and the whitespace between adjacent bar lines.
+    prefix = re.match(r"\s*&?\s*(?:\[[^\]]+\]\s*\(?\s*)*", line).end()
+    if not pipes or prefix < pipes[0]:
+        pipes.insert(0, min(prefix, len(line)))
+    tail = pipes[-1] + int(line.startswith("|", pipes[-1]))
+    if line[tail:].strip(" \t\r\n)"):
+        pipes.append(len(line))
+    result = []
+    for pos in pipes:
+        if result and line[result[-1]] == "|" and not line[result[-1] + 1:pos].strip(" \t\r\n()"):
+            result.pop()
+        result.append(pos)
+    return result
+
+
+@lru_cache(maxsize=3)
+def _source_sections(content: str) -> tuple[tuple[_VoiceLine, ...], ...]:
+    """Use parser order, mapping comments, macros and repeated text back to the actual editor."""
+    stripped = _strip_comments(content)
+    offsets = _build_stripped_to_raw_mapping(content) if stripped != content else range(len(content))
+    expanded = stripped
+    if r"\define{" in stripped.lower():
+        expanded, mapping = _extract_and_expand_defines_with_mapping(stripped)
+        offsets = [offsets[i] for i in mapping]
+    _, rest = _parse_global(expanded)
+    cursor = expanded.find(rest)
+    sections = []
+    for block, lines in _split_sections(rest):
+        parts = []
+        if not lines or (len(lines) == 1 and lines[0] == block and not block.startswith("&")):
+            notes, _ = _extract_lyrics(_parse_global(block)[1])
+            lines = [notes.strip()] if notes.strip() and not notes.lstrip().startswith("\\") else []
+        for line in lines:
+            start = expanded.find(line, cursor)
+            if start < 0 or not line:
+                continue
+            cursor = start + len(line)
+            end = offsets[cursor - 1] + 1
+            if content[end - 1:end] == "[":
+                close = content.find("]", end)
+                if close >= 0:
+                    end = close + 1
+            pipes = [offsets[start + pos] if pos < len(line) else end for pos in _boundaries(line)]
+            parts.append(_VoiceLine(offsets[start], end, tuple(pipes)))
+        if parts:
+            sections.append(tuple(parts))
+    return tuple(sections)
+
+
+def _played_bar_positions(source: str, line: _VoiceLine, count: int) -> tuple[int, ...]:
+    """对齐解析器展开的 :| 反复，不改变用于编辑和预览的原文小节范围。"""
+    written = line.pipes[:-1]
+    if len(written) >= count:
+        return written[:count]
+    played = []
+    repeat_start = 0
+    for start, end in zip(written, line.pipes[1:]):
+        if source[start:start + 2] == "|:":
+            repeat_start = len(played)
+        played.append(start)
+        if source[end - 1:end + 1] == ":|":
+            played.extend(played[repeat_start:])
+            if len(played) > count:
+                break
+    return tuple(played) if len(played) == count else written
+
+
+def score_ranges(score: ParsedScore, source: str) -> dict[tuple[int, int, int], tuple[int, int]]:
+    """Map (section, part, played bar) to an editable range, including written repeats."""
+    result = {}
+    for si, (parts, lines) in enumerate(zip(score.sections, _source_sections(source))):
+        for pi, (part, line) in enumerate(zip(parts, lines)):
+            for bi, start in enumerate(_played_bar_positions(source, line, len(part.bars))):
+                result[si, pi, bi] = line.span(start)
+    return result
+
+
+class PlaybackSegment(NamedTuple):
+    start: float
+    tts_duration: float
+    music_duration: float
+    bar_starts: tuple[float, ...]  # 相对于音乐起点，单位秒
+    positions: tuple[int, ...]
+    section_index: int = 0
+
+
+class PlayingBar(NamedTuple):
+    section: int
+    bar: int
+    position: int
+    fraction: float
+
+
+def build_playback_timeline(
+    content: str,
+    playback_timing: list[tuple[float, float]] | None = None,
+    *,
+    source: str | None = None,
+    parsed: ParsedScore | None = None, segments=None,
+) -> list[PlaybackSegment] | None:
+    """按实际播放顺序绑定每段旁白和音乐的时长。source 是展开导入之前的文本。"""
+    if source is None:
+        source = content
     try:
-        parsed = parse(content)
-        segments = schedule_segments(parsed)
+        if parsed is None:
+            parsed = parse(content)
+        if segments is None:
+            segments = schedule_segments(parsed)
+        sections = _source_sections(source)
     except Exception:
         return None
     if not segments:
         return None
-    try:
-        _, rest = _parse_global(content)
-    except Exception:
-        return None
-    rest_start = content.find(rest) if rest and rest in content else 0
-    sections_raw = _split_sections(rest)
-    # 构建 section -> (content_start, content_end, pipes) 映射；用最后一声部确保多声部时滚动能显示全部
-    section_info: list[tuple[int, int, list[int]]] = []
-    for block, part_lines in sections_raw:
-        if not part_lines:
-            continue
-        block_in_rest = rest.find(block, 0)
-        if block_in_rest < 0:
-            block_in_rest = 0
-        block_abs_start = rest_start + block_in_rest
-        last_line = part_lines[-1]
-        part_line_offset = block.find(last_line, 0)
-        if part_line_offset < 0:
-            part_line_offset = 0
-        abs_start = block_abs_start + part_line_offset
-        pipes = _pipe_positions_at_depth_zero(last_line)
-        section_info.append((abs_start, abs_start + len(last_line), pipes))
-    # (t, tts_dur, music_dur, content_start, content_end, pipes)
-    timeline: list[tuple[float, float, float, int, int, list[int]]] = []
-    t = 0.0
-    seg_idx = 0
-    for seg in segments:
-        tts_dur = sum(len(getattr(tts, "text", "") or "") * _TTS_SEC_PER_CHAR for tts in seg.tts_before)
-        music_dur = 0.0
-        if seg.notes:
-            music_dur = max(n.start_time + n.duration for n in seg.notes)
-        sec_idx = getattr(seg, "section_index", seg_idx)
-        if sec_idx < len(section_info):
-            content_start, content_end, pipes = section_info[sec_idx]
-        elif section_info:
-            content_start, content_end, pipes = section_info[-1]
-        else:
-            content_start, content_end, pipes = 0, len(content), []
-        timeline.append((t, tts_dur, music_dur, content_start, content_end, pipes))
-        t += tts_dur + music_dur
-        seg_idx += 1
+    if playback_timing is None or len(playback_timing) != len(segments):
+        # 旧调用方没有音频信息时只按乐谱推进，不按文本字数猜测合成时间。
+        playback_timing = [(0.0, seg.duration) for seg in segments]
+
+    timeline = []
+    start = 0.0
+    for seg, (tts_duration, music_duration) in zip(segments, playback_timing):
+        index = seg.section_index
+        bar_starts, positions = [], []
+        if music_duration > 0 and index < len(parsed.sections):
+            lines = sections[index] if index < len(sections) else ()
+            voices = [_played_bar_positions(source, line, len(part.bars))
+                      for line, part in zip(lines, parsed.sections[index])]
+            for bar, (seconds, _) in enumerate(bar_intervals(parsed, seg)):
+                bar_starts.append(seconds)
+                # 某一声部可能提前结束，选仍有该小节的最后一行。
+                position = next((voice[bar] for voice in reversed(voices) if bar < len(voice)), -1)
+                positions.append(position)
+        timeline.append(PlaybackSegment(start, tts_duration, music_duration, tuple(bar_starts), tuple(positions), index))
+        start += tts_duration + music_duration
     return timeline
 
 
 def get_position_for_progress(
     content: str,
     progress: float,
-    timeline: list[tuple[float, float, float, int, int, list[int]]] | None = None,
+    timeline: list[PlaybackSegment] | None = None,
     actual_total: float | None = None,
 ) -> int:
-    """
-    根据播放进度 (0-1) 返回应定位的字符位置。
-    乐章内按小节数均分时长，不按字符计算；多声部用最后一声部，确保滚动时全部可见。
-    actual_total: 实际播放总时长（秒），用于缩放 timeline 以匹配真实 TTS 时长。
-    """
-    if timeline:
-        timeline_total = sum(seg[1] + seg[2] for seg in timeline)
-        if timeline_total <= 0:
-            return 0
-        scale = (actual_total / timeline_total) if actual_total and actual_total > 0 else 1.0
-        elapsed = progress * (actual_total if actual_total and actual_total > 0 else timeline_total)
-        t_scaled = 0.0
-        for seg in timeline:
-            tts_dur, music_dur = seg[1], seg[2]
-            content_start, content_end = seg[3], seg[4]
-            pipes = seg[5] if len(seg) > 5 else []
-            seg_len = tts_dur + music_dur
-            seg_end_scaled = t_scaled + seg_len * scale
-            if elapsed < seg_end_scaled:
-                tts_end_scaled = t_scaled + tts_dur * scale
-                if elapsed < tts_end_scaled:
-                    return content_end - 1 if music_dur == 0 else content_start
-                if music_dur > 0 and pipes:
-                    music_start_scaled = tts_end_scaled
-                    music_len_scaled = music_dur * scale
-                    music_progress = (elapsed - music_start_scaled) / music_len_scaled
-                    num_bars = max(1, len(pipes) - 1)
-                    bar_idx = min(int(music_progress * num_bars), num_bars - 1)
-                    pos_in_line = pipes[bar_idx]
-                    return min(content_start + pos_in_line, content_end - 1)
-                if music_dur > 0:
-                    return content_start
-                return content_start
-            t_scaled = seg_end_scaled
-        last = timeline[-1]
-        return min(last[4] - 1, len(content) - 1)
-    # 无 timeline：按小节数均分，用最后一声部
-    try:
-        _, rest = _parse_global(content)
-    except Exception:
-        return 0
-    rest_start = content.find(rest) if rest and rest in content else 0
-    sections = _split_sections(rest)
-    if not sections:
-        return 0
-    total_bars = 0
-    segs: list[tuple[int, int, list[int], int]] = []  # (abs_start, length, pipes, cumulative_bars)
-    for block, part_lines in sections:
-        if not part_lines:
+    """返回当前播放的小节起点。旁白期间没有播放中的小节，返回 -1。"""
+    if not timeline:
+        timeline = build_playback_timeline(content)
+    if not timeline:
+        return -1
+    playing = playing_bar(timeline, progress, actual_total)
+    return playing.position if playing else -1
+
+
+def playing_bar(
+    timeline: list[PlaybackSegment], progress: float, actual_total: float | None = None,
+) -> PlayingBar | None:
+    """Locate a played occurrence and its beat fraction, including repeats and real TTS lengths."""
+    if not timeline:
+        return None
+    last = timeline[-1]
+    total = actual_total or (last.start + last.tts_duration + last.music_duration)
+    elapsed = min(max(progress, 0.0), 1.0) * total + 1e-9
+    for seg in reversed(timeline):
+        if elapsed < seg.start:
             continue
-        block_in_rest = rest.find(block, 0)
-        if block_in_rest < 0:
-            block_in_rest = 0
-        block_abs_start = rest_start + block_in_rest
-        last_line = part_lines[-1]
-        part_line_offset = block.find(last_line, 0)
-        if part_line_offset < 0:
-            part_line_offset = 0
-        abs_start = block_abs_start + part_line_offset
-        pipes = _pipe_positions_at_depth_zero(last_line)
-        num_bars = max(1, len(pipes) - 1)
-        segs.append((abs_start, len(last_line), pipes, total_bars))
-        total_bars += num_bars
-    if total_bars <= 0:
-        return 0
-    target_bar = progress * total_bars
-    for abs_start, length, pipes, cumulative_bars in segs:
-        num_bars = max(1, len(pipes) - 1)
-        if target_bar < cumulative_bars + num_bars:
-            bar_idx = min(int(target_bar - cumulative_bars), num_bars - 1)
-            bar_idx = max(0, bar_idx)
-            pos_in_line = pipes[bar_idx]
-            return min(abs_start + pos_in_line, abs_start + length - 1)
-    return min(segs[-1][0] + segs[-1][1] - 1, len(content) - 1) if segs else 0
+        music_elapsed = elapsed - seg.start - seg.tts_duration
+        if music_elapsed < 0 or not seg.positions:
+            return None
+        bar = bisect_right(seg.bar_starts, music_elapsed) - 1
+        start = seg.bar_starts[bar]
+        end = seg.bar_starts[bar + 1] if bar + 1 < len(seg.positions) else seg.music_duration
+        fraction = min(1.0, max(0.0, (music_elapsed - start) / max(end - start, 1e-9)))
+        return PlayingBar(seg.section_index, bar, seg.positions[bar], fraction)
+    return None
 
 
 def get_bar_ranges_at_cursor(content: str, cursor_pos: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """
-    根据光标位置返回小节高亮范围。
-    返回 (current_bar_ranges, simultaneous_bar_ranges)：
-    - current_bar_ranges: 光标所在声部的当前小节范围 [(start, end), ...]（可能跨行）
-    - simultaneous_bar_ranges: 多声部时，所有同时演奏的小节范围（更浅色高亮）
-    """
-    current: list[tuple[int, int]] = []
-    simultaneous: list[tuple[int, int]] = []
+    """返回当前位置的小节与同篇其他声部的同步小节范围。"""
+    if cursor_pos < 0:
+        return [], []
+    offset = 0
+    # Most edits only need the lines between adjacent blank lines. Macros and
+    # scopes crossing a blank line still require the full source mapping.
+    if len(content) > 4000 and r"\define{" not in content.lower():
+        left = content.rfind("\n\n", 0, cursor_pos)
+        left = left + 2 if left >= 0 else 0
+        right = content.find("\n\n", cursor_pos)
+        right = right if right >= 0 else len(content)
+        prefix = _strip_comments(content[:left])
+        block = _strip_comments(content[left:right])
+        if all(s.count("(") == s.count(")") and s.count("[") == s.count("]") for s in (prefix, block)):
+            offset, content = left, content[left:right]
+            cursor_pos -= offset
     try:
-        _, rest = _parse_global(content)
+        sections = _source_sections(content)
     except Exception:
-        return current, simultaneous
-    rest_start = content.find(rest) if rest and rest in content else 0
-    sections = _split_sections(rest)
-    if not sections:
-        return current, simultaneous
-
-    # 找到包含 cursor_pos 的 block 和 part_line
-    abs_pos = 0
-    found_part_idx = -1
-    found_bar_idx = -1
-    part_lines_of_section: list[str] = []
-    block_abs_start = 0
-    part_line_abs_starts: list[int] = []
-
-    for block, part_lines in sections:
-        if not part_lines:
-            continue
-        block_in_rest = rest.find(block, 0)
-        if block_in_rest < 0:
-            block_in_rest = 0
-        block_abs_start = rest_start + block_in_rest
-        part_line_search = 0
-        for part_idx, part_line in enumerate(part_lines):
-            part_line_offset = block.find(part_line, part_line_search)
-            if part_line_offset < 0:
-                part_line_offset = part_line_search
-            part_line_abs_start = block_abs_start + part_line_offset
-            part_line_abs_end = part_line_abs_start + len(part_line)
-            if part_line_abs_start <= cursor_pos < part_line_abs_end:
-                pipes = _pipe_positions_at_depth_zero(part_line)
-                if not pipes:
-                    break
-                bar_idx = -1
-                for bi in range(len(pipes) - 1):
-                    bar_start = part_line_abs_start + pipes[bi]
-                    bar_end = part_line_abs_start + pipes[bi + 1]
-                    if bar_start <= cursor_pos < bar_end:
-                        bar_idx = bi
-                        break
-                if bar_idx < 0 and pipes:
-                    if cursor_pos < part_line_abs_start + pipes[0]:
-                        bar_idx = 0
-                    else:
-                        bar_idx = len(pipes) - 1
-                if bar_idx >= 0:
-                    found_part_idx = part_idx
-                    found_bar_idx = bar_idx
-                    part_lines_of_section = part_lines
-                    part_line_abs_starts = []
-                    ps = 0
-                    for pl in part_lines:
-                        po = block.find(pl, ps)
-                        if po < 0:
-                            po = ps
-                        part_line_abs_starts.append(block_abs_start + po)
-                        ps = po + len(pl) if po >= 0 else ps
-                    break
-            part_line_search = part_line_offset + len(part_line)
-        if found_part_idx >= 0:
-            break
-
-    if found_part_idx < 0 or found_bar_idx < 0:
-        return current, simultaneous
-
-    for part_idx, part_line in enumerate(part_lines_of_section):
-        pipes = _pipe_positions_at_depth_zero(part_line)
-        if found_bar_idx >= len(pipes) - 1 and pipes:
-            bar_start = part_line_abs_starts[part_idx] + pipes[-1]
-            bar_end = part_line_abs_starts[part_idx] + len(part_line)
-        elif found_bar_idx < len(pipes) - 1:
-            bar_start = part_line_abs_starts[part_idx] + pipes[found_bar_idx]
-            bar_end = part_line_abs_starts[part_idx] + pipes[found_bar_idx + 1]
-        else:
-            continue
-        r = (bar_start, bar_end)
-        if part_idx == found_part_idx:
-            current.append(r)
-        simultaneous.append(r)
-
-    return current, simultaneous
+        return [], []
+    for parts in sections:
+        for line in parts:
+            if not line.start <= cursor_pos < line.end or len(line.pipes) < 2:
+                continue
+            bar = min(max(bisect_right(line.pipes, cursor_pos) - 1, 0), len(line.pipes) - 2)
+            current = [(offset + line.pipes[bar], offset + line.pipes[bar + 1])]
+            together = [(offset + part.pipes[bar], offset + part.pipes[bar + 1])
+                        for part in parts if bar + 1 < len(part.pipes)]
+            return current, together
+    return [], []
 
 
 def _extract_defines_for_preview(content: str) -> str:

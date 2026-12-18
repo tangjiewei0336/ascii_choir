@@ -11,6 +11,7 @@ class ScheduledSegment:
     tts_before: list[TTSEvent]
     notes: list["ScheduledNote"]
     section_index: int = 0  # 对应 score.section_lyrics 的索引
+    duration: float = 0.0  # 包括段尾休止，不含篇章前的 TTS
 
 
 @dataclass
@@ -29,98 +30,37 @@ class ScheduledNote:
 def _merge_tied_events(
     events_with_start: list[tuple[float, "NoteEvent | ChordEvent | RestEvent | GlissEvent | TrillEvent"]],
 ) -> list[tuple[float, float, list[int], float, bool, float]]:
-    """
-    合并连音事件，返回 [(start_beat, duration, midis, volume, is_continuation, distortion), ...]。
-    播放时连音为一个持续音，不重复触发。
-    和弦内各音保持相同时值；连音延续单独输出并标记 is_continuation，由播放器合并。
-    """
-    result: list[tuple[float, float, list[int], float, bool]] = []
-    i = 0
-    while i < len(events_with_start):
-        start_beat, ev = events_with_start[i]
-        if isinstance(ev, RestEvent):
-            i += 1
-            continue
-        if isinstance(ev, NoteEvent):
-            dur = ev.duration_beats
-            vol = ev.volume
-            j = i + 1
-            while getattr(ev, "tied_to_next", False) and j < len(events_with_start):
-                nxt_start, nxt = events_with_start[j]
-                if getattr(nxt, "tied_from_prev", False) and isinstance(nxt, NoteEvent) and nxt.midi == ev.midi:
-                    dur += nxt.duration_beats
-                    j += 1
+    """逐音延续相邻事件共有的音高。新加的和弦音独立起音，也能继续连到下一拍。"""
+    result = []
+    # 同时起音的琴弦可有不同的终止拍。最后再按终点分组，保留普通和弦的选弦和扫弦。
+    groups: list[tuple[float, float, float, dict[int, float]]] = []
+    previous: dict[int, dict[int, float]] = {}
+    for start_beat, ev in events_with_start:
+        if isinstance(ev, (NoteEvent, ChordEvent)):
+            pitches = [ev.midi] if isinstance(ev, NoteEvent) else ev.midis
+            tied = getattr(ev, "tied_from_prev_midis", []) or pitches
+            end = start_beat + ev.duration_beats
+            current = {}
+            fresh = {}
+            for midi in pitches:
+                active = previous.get(midi)
+                if (ev.tied_from_prev and midi in tied and active is not None
+                        and abs(active[midi] - start_beat) < 1e-7):
+                    active[midi] = end
+                    current[midi] = active
                 else:
-                    break
-            dist = getattr(ev, "distortion", 0.0)
-            result.append((start_beat, dur, [ev.midi], vol, False, dist))
-            i = j
+                    fresh[midi] = end
+                    current[midi] = fresh
+            if ev.arpeggio and len(fresh) > 1:
+                delay = min(0.05, ev.duration_beats / len(fresh))
+                for index, midi in enumerate(sorted(fresh)):
+                    current[midi] = {midi: end}
+                    groups.append((start_beat + index * delay, ev.volume, ev.distortion, current[midi]))
+            elif fresh:
+                groups.append((start_beat, ev.volume, ev.distortion, fresh))
+            previous = current
             continue
-        if isinstance(ev, ChordEvent):
-            vol = ev.volume
-            merge_dur_by_midi: dict[int, float] = {m: 0.0 for m in ev.midis}
-            extra_notes: list[tuple[float, float, int]] = []
-            j = i + 1
-            while getattr(ev, "tied_to_next", False) and j < len(events_with_start):
-                nxt_start, nxt = events_with_start[j]
-                if not getattr(nxt, "tied_from_prev", False):
-                    break
-                if isinstance(nxt, NoteEvent):
-                    if nxt.midi in ev.midis:
-                        merge_dur_by_midi[nxt.midi] += nxt.duration_beats
-                        j += 1
-                    else:
-                        extra_notes.append((nxt_start, nxt.duration_beats, nxt.midi))
-                        j += 1
-                elif isinstance(nxt, ChordEvent):
-                    tied_midis = getattr(nxt, "tied_from_prev_midis", []) or [
-                        m for m in nxt.midis if m in ev.midis
-                    ]
-                    for m in ev.midis:
-                        if m in tied_midis:
-                            merge_dur_by_midi[m] += nxt.duration_beats
-                    for m in nxt.midis:
-                        if m not in ev.midis:
-                            extra_notes.append((nxt_start, nxt.duration_beats, m))
-                    j += 1
-                    # 不 break，继续处理后续连音和弦（如 ~x|~x|~x）
-                else:
-                    break
-            # 琶音 [a]：从低到高快速连续，同时终止
-            arpeggio = getattr(ev, "arpeggio", False) and len(ev.midis) > 1
-            if arpeggio:
-                delay_beats = 0.05  # 每音间隔约 50ms @ 120bpm
-                sorted_midis = sorted(ev.midis)
-                n = len(sorted_midis)
-                tied_dur = 0.0
-                for m in ev.midis:
-                    tied_dur = max(tied_dur, merge_dur_by_midi.get(m, 0))
-                # 连音延续：所有音同时结束（chord_end + tied_dur），续时从各音各自结束处开始
-                chord_end = start_beat + ev.duration_beats
-                common_end = chord_end + tied_dur
-                dist = getattr(ev, "distortion", 0.0)
-                for idx, m in enumerate(sorted_midis):
-                    note_start = start_beat + idx * delay_beats
-                    note_dur = ev.duration_beats - (n - 1 - idx) * delay_beats
-                    if note_dur > 0:
-                        result.append((note_start, note_dur, [m], vol, False, dist))
-                    if merge_dur_by_midi.get(m, 0) > 0:
-                        note_end = note_start + note_dur
-                        cont_dur = common_end - note_end
-                        if cont_dur > 0:
-                            result.append((note_end, cont_dur, [m], vol, True, dist))
-            else:
-                dist = getattr(ev, "distortion", 0.0)
-                # 和弦整体：各音相同时值
-                result.append((start_beat, ev.duration_beats, list(ev.midis), vol, False, dist))
-                # 连音延续：从和弦结束后开始
-                for m in ev.midis:
-                    if merge_dur_by_midi.get(m, 0) > 0:
-                        result.append((start_beat + ev.duration_beats, merge_dur_by_midi[m], [m], vol, True, dist))
-            for nxt_start, nxt_dur, m in extra_notes:
-                result.append((nxt_start, nxt_dur, [m], vol, False, dist))
-            i = j
-            continue
+        previous = {}
         if isinstance(ev, GlissEvent):
             # 滑音：生成半音序列，快速连续播放模拟滑音效果。每音持续 +50% 改善听感（音符重叠更顺滑）
             lo, hi = min(ev.start_midi, ev.end_midi), max(ev.start_midi, ev.end_midi)
@@ -134,8 +74,7 @@ def _merge_tied_events(
             dist = getattr(ev, "distortion", 0.0)
             for idx, m in enumerate(chromatic):
                 note_start = start_beat + idx * step_beats
-                result.append((note_start, note_dur, [m], ev.volume, False, dist))
-            i += 1
+                result.append((note_start, min(note_dur, start_beat + ev.duration_beats - note_start), [m], ev.volume, False, dist))
             continue
         if isinstance(ev, TrillEvent):
             # 颤音：主音与上/下方音快速交替。lower_midi 非空时为下颤音
@@ -147,10 +86,13 @@ def _merge_tied_events(
                 m = alt_midi if idx % 2 else ev.main_midi
                 note_start = start_beat + idx * step_beats
                 result.append((note_start, step_beats, [m], ev.volume, False, dist))
-            i += 1
-            continue
-        i += 1
-    return result
+    for start, volume, dist, ends in groups:
+        chords: dict[float, list[int]] = {}
+        for midi, end in ends.items():
+            chords.setdefault(end, []).append(midi)
+        for end, pitches in chords.items():
+            result.append((start, end - start, pitches, volume, False, dist))
+    return sorted(result, key=lambda item: item[0])
 
 
 def _part_events_to_scheduled(
@@ -240,6 +182,20 @@ def _get_bar_duration(bar: BarContent, default_beats: float) -> float:
     return total if total > 0 else default_beats
 
 
+def bar_intervals(score: ParsedScore, segment: ScheduledSegment):
+    """Music-only [start, end) times, including empty bars and partial DC/Fine passes."""
+    i = segment.section_index
+    settings = score.section_settings[i] if i < len(score.section_settings) else score.settings
+    default = 4.0 if settings.no_bar_check else float(settings.beat_numerator)
+    beats = 0.0
+    for row in _align_parts(score.sections[i]):
+        start = beats * 60 / settings.bpm
+        if start >= segment.duration - 1e-9:
+            break
+        beats += max(_get_bar_duration(item, default) for item in row)
+        yield start, min(segment.duration, beats * 60 / settings.bpm)
+
+
 def _collect_notes_from_aligned(
     aligned: list[list[BarContent]],
     start_beat: float,
@@ -311,8 +267,7 @@ def schedule(score: ParsedScore) -> list[ScheduledNote]:
                 instrument=getattr(n, "instrument", "grand_piano"),
                 distortion=getattr(n, "distortion", 0.0),
             ))
-        if seg.notes:
-            t_offset += max(n.start_time + n.duration for n in seg.notes)
+        t_offset += seg.duration
     all_notes.sort(key=lambda n: (n.start_time, -len(n.midis)))
     return all_notes
 
@@ -364,7 +319,7 @@ def schedule_segments(score: ParsedScore) -> list[ScheduledSegment]:
             )
             for n in notes1
         ]
-        segments.append(ScheduledSegment(tts_before=tts_before, notes=rel_notes, section_index=sec_idx))
+        segments.append(ScheduledSegment(tts_before, rel_notes, sec_idx, (next_beat - global_beat) / beats_per_second))
         global_beat = next_beat
 
         if hit_dc:
@@ -395,7 +350,7 @@ def schedule_segments(score: ParsedScore) -> list[ScheduledSegment]:
                     )
                     for n in nd
                 ]
-                dc_segments.append(ScheduledSegment(tts_before=tts, notes=rel, section_index=s_idx))
+                dc_segments.append(ScheduledSegment(tts, rel, s_idx, (next_b - dc_beat) / bps))
                 dc_beat = next_b
                 if hit_f:
                     break

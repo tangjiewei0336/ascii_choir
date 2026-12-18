@@ -1,41 +1,28 @@
 """
 音频播放器：加载 WAV 并按时序混音播放，支持 TTS
 """
+
+from copy import copy
+
 import numpy as np
 
 from src.audio.audio_cache import (
-    cache_key_lyrics_from_parsed,
     cache_key_play,
-    get_cached_audio,
+    get_cached_audio_with_timing,
     save_audio_to_cache,
 )
 import soundfile as sf
-import sounddevice as sd
 from pathlib import Path
 from typing import Callable, Optional
 
+from src.audio.output import play_samples
 from src.audio.sound_loader import load_sound_library, get_default_sound_path
 from src.instruments.instrument_registry import get_instrument_path_for_note
-from src.core.scheduler import ScheduledNote, schedule, schedule_segments, ScheduledSegment
+from src.core.parser import SYNTHV_VOICES
+from src.core.scheduler import ScheduledNote, schedule_segments
 from src.core.validator import parse
-
-try:
-    from src.voice.tts_helper import generate_tts_audio
-except ImportError:
-    def generate_tts_audio(*args, **kwargs):
-        return None
-
-try:
-    from src.voice.lyrics_synth import synthesize_lyrics, has_lyrics_voice, get_lyrics_part_indices
-except ImportError:
-    def synthesize_lyrics(*args, **kwargs):
-        return None
-
-    def has_lyrics_voice(*args, **kwargs):
-        return False
-
-    def get_lyrics_part_indices(*args, **kwargs):
-        return []
+from src.voice.lyrics_synth import VocalPlan, VoiceTrack, prepare_vocal_sections, render_vocals, voice_cache_version
+from src.voice.tts_helper import generate_tts_audio
 
 
 def _apply_reverb(audio: np.ndarray, amount: int, sample_rate: int) -> np.ndarray:
@@ -50,20 +37,19 @@ def _apply_reverb(audio: np.ndarray, amount: int, sample_rate: int) -> np.ndarra
     dry = 1.0 - wet
     n = len(audio)
     # 梳状滤波器：带反馈的延迟线，产生衰减尾音
-    comb_delays = [int(0.03 * sample_rate), int(0.037 * sample_rate), int(0.041 * sample_rate), int(0.047 * sample_rate)]
+    comb_delays = [max(1, int(delay * sample_rate)) for delay in (0.03, 0.037, 0.041, 0.047)]
     comb_decay = 0.55
-    buf_len = n + max(comb_delays) + 512
-    buf = np.zeros(buf_len, dtype=np.float32)
-    buf[:n] = audio
-    comb_sum = np.zeros(buf_len, dtype=np.float32)
+    comb_sum = np.zeros(n, dtype=np.float32)
     for d in comb_delays:
-        out = np.zeros(buf_len, dtype=np.float32)
-        for i in range(d, min(buf_len, n + d * 2)):
-            out[i] = buf[i] + comb_decay * out[i - d]
+        # 一个延迟周期内的采样互不依赖，整块计算反馈。曲长以外的尾音不参与混音。
+        out = np.zeros(n, dtype=np.float32)
+        for start in range(d, n, d):
+            end = min(start + d, n)
+            out[start:end] = audio[start:end] + comb_decay * out[start - d:end - d]
         comb_sum += out
     comb_sum /= len(comb_delays)
     # 取混响尾
-    reverb_tail = comb_sum[:n].astype(np.float32)
+    reverb_tail = comb_sum
     # 归一化混响电平，避免过载，保留足够响度
     rms = np.sqrt(np.mean(reverb_tail ** 2) + 1e-12)
     if rms > 0.8:
@@ -81,13 +67,25 @@ class Player:
         self._sound_library_path = path
         self.sound_map = load_sound_library(path)
         self.sample_rate = 44100  # 统一采样率
-        self._cache: dict[int, np.ndarray] = {}
+        self._cache: dict[tuple[str, int], np.ndarray] = {}
+        self._libraries = {path: self.sound_map}
         self._stop_requested = False
+        self._prepared = False
+        # 按实际播放顺序，每项为本段的（旁白秒数、音乐秒数）。
+        self.playback_timing: list[tuple[float, float]] | None = None
+        self.live_accompaniment_gain = 1.0
         self._on_progress: Optional[Callable[..., None]] = None
 
     def set_progress_callback(self, callback: Callable[..., None]):
         """设置进度回调 (current, total, phase, status=None)。phase 为 'generating' 或 'playing'，status 为可选自定义状态文本"""
         self._on_progress = callback
+
+    def for_audition(self):
+        """Share loaded instrument samples, never share stop state, timing or callbacks."""
+        preview = copy(self)
+        preview.prepare_playback()
+        preview._on_progress = None
+        return preview
     
     def _load_wav(
         self,
@@ -102,7 +100,9 @@ class Player:
         cache_key = (lib_path, midi)
         if cache_key in self._cache:
             return self._cache[cache_key]
-        sound_map = load_sound_library(lib_path)
+        if lib_path not in self._libraries:
+            self._libraries[lib_path] = load_sound_library(lib_path)
+        sound_map = self._libraries[lib_path]
         path = sound_map.get(midi)
         if not path or not Path(path).exists():
             return None
@@ -139,7 +139,7 @@ class Player:
                 prev_end = prev.start_time + prev.duration
                 if abs(prev_end - n.start_time) > 1e-6:
                     continue
-                if midi not in prev.midis:
+                if midi not in prev.midis or prev.part_index != n.part_index:
                     continue
                 # 找到：合并延续
                 merged = True
@@ -235,114 +235,134 @@ class Player:
         
         return mix, total_duration
 
-    def render_audio(self, score_text: str) -> tuple[np.ndarray, float] | None:
-        """
-        解析并生成简谱音频，不播放。返回 (audio_mono, duration_seconds) 或 None（空曲目）。
-        支持 TTS、歌词合成，使用与 play_score 相同的缓存。
-        """
+    def prepare_playback(self) -> None:
+        """在启动工作线程前重置标志，保留用户在工作线程启动期间发出的停止请求。"""
+        self.playback_timing = None
         self._stop_requested = False
-        lib_path = self._sound_library_path
-        ck = cache_key_play(score_text, lib_path, self.sample_rate)
-        cached = get_cached_audio(ck)
-        if cached is not None:
-            return cached
+        self._prepared = True
 
-        parsed = parse(score_text)
-        segments = schedule_segments(parsed)
-        if not segments:
+    def render_audio(self, score_text: str) -> tuple[np.ndarray, float] | None:
+        """导出必须生成完整音频，不通过外部编辑器实时播放。"""
+        result = self._prepare_mix(score_text, playback=False)
+        return result[:2] if result else None
+
+    def _prepare_mix(
+        self, score_text: str, *, playback: bool, parsed=None, on_timing=None,
+    ) -> tuple[np.ndarray, float, list[VoiceTrack]] | None:
+        """返回本地混音、总时长以及仅在播放时交给桌面编辑器的声部。"""
+        if not self._prepared:
+            self.prepare_playback()
+        self._prepared = False
+        if self._stop_requested:
             return None
+        if parsed is None:
+            parsed = parse(score_text)
+        voices = {v for section in parsed.section_lyrics for _, _, v, _, _ in section}
+        segments = schedule_segments(parsed)
+        music_samples = [round(seg.duration * self.sample_rate) for seg in segments]
+        has_tts = any(seg.tts_before for seg in segments)
+        live_plan = None
+        live_tracks = []
+        has_sv = bool(voices.intersection(SYNTHV_VOICES))
+        accompaniment_gain = self.live_accompaniment_gain if has_sv else 1.0
+        if playback and has_sv:
+            from src.voice import synthv, synthv_live
+            plan = VocalPlan(parsed, segments, self.sample_rate)
+            tracks = plan.synthv_tracks()
+            if tracks and not synthv._stem_file(tracks).is_file() and synthv_live.connected():
+                live_plan, live_tracks = plan, tracks
 
-        n_seg = len(segments)
-        total_work = max(n_seg, 1)
-        if self._on_progress:
-            self._on_progress(0, total_work, "generating", "准备中...")
+        # 联动混音不含编辑器演唱的声部，不能复用或写入整曲音频缓存。
+        if not live_plan:
+            version = voice_cache_version(voices)
+            if accompaniment_gain != 1.0:
+                version += f"|backing={accompaniment_gain}"
+            ck = cache_key_play(score_text, self._sound_library_path, self.sample_rate, version)
+            cached = get_cached_audio_with_timing(ck, require_timing=has_tts)
+            if cached is not None:
+                audio, duration, timing = cached
+                # 无旁白可直接从乐谱还原各段时长。
+                if not has_tts:
+                    timing = [(0.0, count / self.sample_rate) for count in music_samples]
+                if (
+                    timing is not None and len(timing) == len(segments)
+                    and round(sum(t + m for t, m in timing) * self.sample_rate) == len(audio)
+                ):
+                    self.playback_timing = timing
+                    if on_timing:
+                        on_timing(parsed, segments, timing)
+                    return audio, duration, []
 
+        total = len(segments)
         audio_parts: list[np.ndarray] = []
-        total_duration = 0.0
-        seg_idx = 0
+        timing = []
+        tts_complete = True
+        narration_samples = 0
+        narration_offsets = []
 
-        while seg_idx < len(segments):
-            seg = segments[seg_idx]
-            for tts in seg.tts_before:
-                if self._stop_requested:
-                    break
-                if self._on_progress:
-                    self._on_progress(seg_idx, total_work, "generating", f"TTS/VOICEVOX 生成中 {seg_idx + 1}/{total_work}")
-                voice_id = getattr(tts, "voice_id", None)
-                tts_result = generate_tts_audio(tts.text, tts.lang, self.sample_rate, voice_id=voice_id)
-                if tts_result:
-                    tts_audio, tts_dur = tts_result
-                    audio_parts.append(tts_audio)
-                    total_duration += tts_dur
+        def progress(current: float, status: str):
+            if self._on_progress:
+                self._on_progress(current, total, "generating", status)
 
+        if live_plan:
+            progress(0, "正在准备 Synthesizer V 联动伴奏…")
+            sections = live_plan.sections()
+        else:
+            progress(0, "Synthesizer V 歌声生成中..." if voices.intersection(SYNTHV_VOICES) else "准备中...")
+            try:
+                sections = prepare_vocal_sections(
+                    parsed, segments, self.sample_rate, should_stop=lambda: self._stop_requested,
+                    on_status=lambda status: progress(0, status),
+                )
+            except InterruptedError:
+                return None
+        for i, (seg, section) in enumerate(zip(segments, sections)):
             if self._stop_requested:
-                break
-
-            if not seg.notes:
-                seg_idx += 1
-                if self._on_progress:
-                    self._on_progress(seg_idx, total_work, "generating", f"段 {seg_idx}/{n_seg} 完成")
+                return None
+            speech_start = narration_samples
+            for tts in seg.tts_before:
+                progress(i, f"TTS 生成中 {i + 1}/{total}")
+                result = generate_tts_audio(tts.text, tts.lang, self.sample_rate, voice_id=tts.voice_id)
+                if result and len(result[0]):
+                    audio_parts.append(result[0])
+                    narration_samples += len(result[0])
+                else:
+                    tts_complete = False
+            narration_offsets.append(narration_samples)
+            speech_samples = narration_samples - speech_start
+            timing.append((speech_samples / self.sample_rate, music_samples[i] / self.sample_rate))
+            if not seg.duration:
                 continue
 
-            lyrics_parts = get_lyrics_part_indices(parsed, seg.section_index) if has_lyrics_voice(parsed, seg.section_index) else []
-
-            if lyrics_parts:
-                merge_segs: list[ScheduledSegment] = [seg]
-                j = seg_idx + 1
-                while j < len(segments) and not segments[j].tts_before:
-                    merge_segs.append(segments[j])
-                    j += 1
-
-                if self._on_progress:
-                    self._on_progress(seg_idx, total_work, "generating", f"VOICEVOX 歌声生成中 {seg_idx + 1}-{j}/{n_seg}")
-
-                lyrics_ck = cache_key_lyrics_from_parsed(parsed, seg.section_index, self.sample_rate)
-                sing_result = synthesize_lyrics(
-                    parsed, seg.section_index, self.sample_rate, max_duration_seconds=None, cache_key=lyrics_ck
+            # 每段使用调度器算出的总时长，尾部休止和整段休止也要保留。
+            mix = np.zeros(music_samples[i], dtype=np.float32)
+            if section.synthv_audio is not None:
+                mix[:len(section.synthv_audio)] += section.synthv_audio
+            tracks = section.tracks
+            if tracks:
+                label = "重音 Teto" if any(track.voice == "teto" for track in tracks) else "VOICEVOX"
+                progress(i, f"{label} 歌声生成中 {i + 1}/{total}")
+                vocals = render_vocals(
+                    tracks, self.sample_rate,
+                    on_progress=lambda n, count: progress(i + n / (count + 1), f"歌声生成中 {n}/{count}"),
                 )
-                voice_audio = sing_result[0] if sing_result else np.array([], dtype=np.float32)
+                if vocals:
+                    mix[:len(vocals[0])] += vocals[0][:len(mix)]
+            if self._stop_requested:
+                return None
+            accompaniment = [note for note in seg.notes if note.part_index not in section.parts]
+            if accompaniment:
+                progress(i + len(tracks) / (len(tracks) + 1), f"伴奏生成中 {i + 1}/{total}")
+                acc, _ = self._render_notes(accompaniment)
+                if accompaniment_gain != 1.0:
+                    acc = acc * accompaniment_gain
+                mix[:len(acc)] += acc[:len(mix)]
+            audio_parts.append(mix)
+            progress(i + 1, f"段 {i + 1}/{total} 完成")
 
-                lyrics_set = set(lyrics_parts)
-                t_offset = 0.0
-                accomp_parts: list[tuple[np.ndarray, float]] = []
-                for mseg in merge_segs:
-                    other_notes = [n for n in mseg.notes if n.part_index not in lyrics_set]
-                    if other_notes:
-                        acc, acc_dur = self._render_notes(other_notes)
-                        if len(acc) > 0:
-                            accomp_parts.append((acc, t_offset))
-                    if mseg.notes:
-                        t_offset += max(n.start_time + n.duration for n in mseg.notes)
-
-                target_len = max(len(voice_audio), int(t_offset * self.sample_rate) + 1)
-                mix = np.zeros(target_len, dtype=np.float32)
-                if len(voice_audio) > 0:
-                    mix[:len(voice_audio)] += voice_audio
-                for acc_audio, offset in accomp_parts:
-                    start_samp = int(offset * self.sample_rate)
-                    end_samp = min(start_samp + len(acc_audio), target_len)
-                    mix[start_samp:end_samp] += acc_audio[: end_samp - start_samp]
-
-                audio_parts.append(mix)
-                total_duration += target_len / self.sample_rate
-                seg_idx = j
-            else:
-                if self._on_progress:
-                    self._on_progress(seg_idx, total_work, "generating", f"伴奏生成中 {seg_idx + 1}/{total_work}")
-                seg_audio, seg_dur = self._render_notes(seg.notes)
-                audio_parts.append(seg_audio)
-                total_duration += seg_dur
-                seg_idx += 1
-            if self._on_progress:
-                self._on_progress(seg_idx, total_work, "generating", f"段 {seg_idx}/{n_seg} 完成")
-
-        if not audio_parts:
+        if self._stop_requested or not any(len(part) for part in audio_parts):
             return None
-
-        audio = np.concatenate([a for a in audio_parts if len(a) > 0])
-        if len(audio) == 0:
-            return None
-
+        audio = np.concatenate(audio_parts)
         max_val = np.abs(audio).max()
         if max_val > 1.0:
             audio = audio / max_val * 0.95
@@ -354,181 +374,144 @@ class Player:
             audio = _apply_reverb(audio, reverb, self.sample_rate)
 
         total_duration = len(audio) / self.sample_rate
-        save_audio_to_cache(ck, audio, total_duration)
-        return audio, total_duration
+        if live_plan:
+            if narration_samples:
+                live_tracks = live_plan.synthv_tracks(narration_offsets)
+        elif tts_complete:
+            save_audio_to_cache(ck, audio, total_duration, timing=timing if has_tts else None)
+        self.playback_timing = timing
+        if on_timing:
+            on_timing(parsed, segments, timing)
+        return audio, total_duration, live_tracks
     
-    def play_score(self, score_text: str) -> float:
+    def play_score(self, score_text: str, *, parsed=None, on_timing=None) -> float:
         """
         解析并播放简谱，返回总时长(秒)。
         支持篇章间 TTS（\\tts{text}{lang}）。
         阻塞直到播放完成或 stop 被调用。
         通过哈希缓存已生成的音频，重复播放同一曲目时直接加载缓存。
         """
-        self._stop_requested = False
-
-        # 检查全曲缓存
-        lib_path = self._sound_library_path
-        ck = cache_key_play(score_text, lib_path, self.sample_rate)
-        cached = get_cached_audio(ck)
-        if cached is not None:
-            audio, total_duration = cached
-            audio_stereo = np.column_stack([audio, audio])
-            sd.play(audio_stereo, self.sample_rate)
-            step_ms = 50
-            elapsed = 0.0
-            while elapsed < total_duration and not self._stop_requested:
-                sd.sleep(step_ms)
-                elapsed += step_ms / 1000.0
-                if self._on_progress:
-                    self._on_progress(min(elapsed, total_duration), total_duration, "playing")
-            if self._stop_requested:
-                sd.stop()
-            return total_duration
-
-        parsed = parse(score_text)
-        segments = schedule_segments(parsed)
-
-        if not segments:
+        rendered = self._prepare_mix(score_text, playback=True, parsed=parsed, on_timing=on_timing)
+        if rendered is None or self._stop_requested:
             return 0.0
+        audio, total_duration, live_tracks = rendered
+        if live_tracks:
+            return self._play_live(audio, total_duration, live_tracks)
+        play_samples(audio, self.sample_rate, lambda: self._stop_requested, self._on_progress)
+        return total_duration
 
-        n_seg = len(segments)
-        total_tts = sum(len(s.tts_before) for s in segments)
-        # 以 segment 数为总量，便于显示「段 X/Y」（如 3 段 lyrics 显示 1/3、2/3、3/3）
-        total_work = max(n_seg, 1)
+    def _play_live(self, audio: np.ndarray, duration: float, tracks: list[VoiceTrack]) -> float:
+        """先备好伴奏，再以编辑器的实际播放位置为时钟。"""
+        import sounddevice as sd
+        from src.voice import synthv_live
 
-        work_done = 0
-        if self._on_progress:
-            self._on_progress(0, total_work, "generating", "准备中...")
+        def status(message: str):
+            if self._on_progress:
+                self._on_progress(0, 1, "generating", message)
 
-        # 先生成全部内容再播放，避免不同步。有歌词时合并相关篇章，避免唱完后再用 MIDI 重复演奏
-        audio_parts: list[np.ndarray] = []
-        total_duration = 0.0
-        seg_idx = 0
+        rate = self.sample_rate
+        narration = []
+        offset = 0
+        for speech, music in self.playback_timing or ():
+            end = offset + round(speech * rate)
+            if end > offset:
+                narration.append((offset, end))
+            offset = end + round(music * rate)
 
-        while seg_idx < len(segments):
-            seg = segments[seg_idx]
-            # TTS（篇章前）
-            for tts in seg.tts_before:
+        # Only the polling thread reads the editor's status file. The device
+        # callback owns the local sample cursor, including any waiting time.
+        playhead = cursor = last_head = device_limit = None
+        waiting = 0
+        cues = iter(narration)
+        cue = next(cues, None)
+        tick = round(0.040 * rate)  # Lua status refresh interval
+        tolerance = 3 * tick
+        max_lead = round(0.5 * rate)
+
+        def output(buffer, frames, timing, _status):
+            nonlocal cursor, last_head, waiting, cue, device_limit
+            buffer.fill(0)
+            head = playhead
+            if head is None or self._stop_requested:
+                return
+            delay = max(0, timing.outputBufferDacTime - timing.currentTime)
+            target = head + round(delay * rate)
+            if cursor is None:
+                cursor = 0 if cue and cue[0] == 0 else target
+
+            # Finish speech without chopping syllables while SV buffers. Hold
+            # at its exact last sample until the editor reaches the music.
+            while cue and cursor >= cue[1]:
+                if target + tick < cue[1]:
+                    return
+                cue = next(cues, None)
+            if cue and cursor >= cue[0]:
+                limit = len(audio)
+                waiting = 0
+            else:
+                # The UI heartbeat can stall even while the editor continues
+                # singing. Correct drift on fresh reports, not on every block.
+                if head != last_head:
+                    if target - cursor > tolerance:
+                        cursor = target
+                    if cursor - target > tolerance or waiting:
+                        waiting = max(0, cursor - target)
+                limit = min(len(audio), target + max_lead)
+            if cue and target + tick < cue[1]:
+                # A device block can span either edge of a short cue.
+                limit = min(limit, cue[0] if target + tick < cue[0] else cue[1])
+            last_head = head
+            silence = min(waiting, frames)
+            waiting -= silence
+            count = min(frames - silence, limit - cursor)
+            if count > 0:
+                buffer[silence:silence + count] = audio[cursor:cursor + count, None]
+                cursor += count
+                if not getattr(_status, "output_underflow", False):
+                    device_limit = max(device_limit or 0, cursor - round(delay * rate))
+
+        stream = session = None
+        try:
+            if audio.any():
+                stream = sd.OutputStream(channels=2, samplerate=self.sample_rate,
+                                         latency="low", dtype="float32", callback=output)
+                stream.start()
+            try:
+                session = synthv_live.play(
+                    tracks, duration_seconds=duration,
+                    should_stop=lambda: self._stop_requested, on_status=status,
+                )
+            except InterruptedError:
+                return 0.0
+            if self._stop_requested:
+                return 0.0
+            position = session.position()
+            if position < 0 or position >= duration:
+                return 0.0
+            while 0 <= position < duration and not self._stop_requested:
+                playhead = round(position * rate)
+                if self._on_progress:
+                    # The editor may keep advancing while the local output is stalled.
+                    if stream is not None and device_limit is None:
+                        device_limit = playhead
+                    confirmed = device_limit / rate if device_limit is not None and playhead > device_limit else position
+                    self._on_progress(confirmed, duration, "playing")
+                sd.sleep(30)
                 if self._stop_requested:
                     break
-                if self._on_progress:
-                    self._on_progress(seg_idx, total_work, "generating", f"TTS/VOICEVOX 生成中 {seg_idx + 1}/{total_work}")
-                voice_id = getattr(tts, "voice_id", None)
-                tts_result = generate_tts_audio(tts.text, tts.lang, self.sample_rate, voice_id=voice_id)
-                if tts_result:
-                    tts_audio, tts_dur = tts_result
-                    audio_parts.append(tts_audio)
-                    total_duration += tts_dur
+                position = session.position()
+            return duration
+        finally:
+            try:
+                if stream is not None:
+                    try:
+                        stream.abort()
+                    finally:
+                        stream.close()
+            finally:
+                if session is not None:
+                    session.stop()
 
-            if self._stop_requested:
-                break
-
-            if not seg.notes:
-                seg_idx += 1
-                if self._on_progress:
-                    self._on_progress(seg_idx, total_work, "generating", f"段 {seg_idx}/{n_seg} 完成")
-                continue
-
-            lyrics_parts = get_lyrics_part_indices(parsed, seg.section_index) if has_lyrics_voice(parsed, seg.section_index) else []
-
-            if lyrics_parts:
-                # 有歌词：合并本段及后续无 TTS 的篇章，歌声 + 伴奏一次性混合，避免唱完再 MIDI 重复
-                merge_segs: list[ScheduledSegment] = [seg]
-                j = seg_idx + 1
-                while j < len(segments) and not segments[j].tts_before:
-                    merge_segs.append(segments[j])
-                    j += 1
-
-                n_voices = len(lyrics_parts)
-                if self._on_progress:
-                    self._on_progress(seg_idx, total_work, "generating", f"VOICEVOX 歌声生成中 0/? 段")
-
-                def _lyrics_progress(voice_cur: int, voice_tot: int):
-                    if self._on_progress and voice_tot > 0:
-                        frac = seg_idx + (voice_cur / voice_tot) * (j - seg_idx)
-                        self._on_progress(
-                            frac, total_work, "generating",
-                            f"VOICEVOX 歌声生成中 {voice_cur}/{voice_tot} 段"
-                        )
-
-                lyrics_ck = cache_key_lyrics_from_parsed(parsed, seg.section_index, self.sample_rate)
-                sing_result = synthesize_lyrics(
-                    parsed, seg.section_index, self.sample_rate,
-                    max_duration_seconds=None, cache_key=lyrics_ck, on_progress=_lyrics_progress
-                )
-                voice_audio = sing_result[0] if sing_result else np.array([], dtype=np.float32)
-
-                # 合并所有篇章的伴奏（排除所有人声轨），按时间偏移拼接
-                lyrics_set = set(lyrics_parts)
-                t_offset = 0.0
-                accomp_parts: list[tuple[np.ndarray, float]] = []
-                for mseg in merge_segs:
-                    other_notes = [n for n in mseg.notes if n.part_index not in lyrics_set]
-                    if other_notes:
-                        acc, acc_dur = self._render_notes(other_notes)
-                        if len(acc) > 0:
-                            accomp_parts.append((acc, t_offset))
-                    if mseg.notes:
-                        t_offset += max(n.start_time + n.duration for n in mseg.notes)
-
-                target_len = max(
-                    len(voice_audio),
-                    int(t_offset * self.sample_rate) + 1,
-                )
-                mix = np.zeros(target_len, dtype=np.float32)
-                if len(voice_audio) > 0:
-                    mix[:len(voice_audio)] += voice_audio
-                for acc_audio, offset in accomp_parts:
-                    start_samp = int(offset * self.sample_rate)
-                    end_samp = min(start_samp + len(acc_audio), target_len)
-                    mix[start_samp:end_samp] += acc_audio[: end_samp - start_samp]
-
-                audio_parts.append(mix)
-                total_duration += target_len / self.sample_rate
-                seg_idx = j
-            else:
-                if self._on_progress:
-                    self._on_progress(seg_idx, total_work, "generating", f"伴奏生成中 {seg_idx + 1}/{total_work}")
-                seg_audio, seg_dur = self._render_notes(seg.notes)
-                audio_parts.append(seg_audio)
-                total_duration += seg_dur
-                seg_idx += 1
-            if self._on_progress:
-                self._on_progress(seg_idx, total_work, "generating", f"段 {seg_idx}/{n_seg} 完成")
-
-        if not audio_parts:
-            return 0.0
-
-        audio = np.concatenate([a for a in audio_parts if len(a) > 0])
-        if len(audio) == 0:
-            return 0.0
-
-        # 归一化
-        max_val = np.abs(audio).max()
-        if max_val > 1.0:
-            audio = audio / max_val * 0.95
-
-        # 保存到缓存供下次使用
-        total_duration = len(audio) / self.sample_rate
-        save_audio_to_cache(ck, audio, total_duration)
-
-        audio_stereo = np.column_stack([audio, audio])
-
-        sd.play(audio_stereo, self.sample_rate)
-
-        step_ms = 50
-        elapsed = 0.0
-        while elapsed < total_duration and not self._stop_requested:
-            sd.sleep(step_ms)
-            elapsed += step_ms / 1000.0
-            if self._on_progress:
-                self._on_progress(min(elapsed, total_duration), total_duration, "playing")
-
-        if self._stop_requested:
-            sd.stop()
-
-        return total_duration
-    
     def stop(self):
         """请求停止播放"""
         self._stop_requested = True
@@ -547,6 +530,7 @@ def play_async(score_text: str, on_progress=None):
     def run():
         player.play_score(score_text)
     
+    player.prepare_playback()
     t = threading.Thread(target=run)
     t.start()
     return player, t

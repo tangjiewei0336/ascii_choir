@@ -19,21 +19,17 @@ from src.core.parser import (
     ChordEvent,
 )
 from src.utils.chord_symbols import parse_chord_symbol
+from src.utils.track_visibility import SCORE_COMMENT
 
 
 def _build_stripped_to_raw_mapping(raw_text: str) -> list[int]:
     """构建 stripped 位置到 raw 位置的映射。stripped 与 parser 去注释后一致。"""
     mapping: list[int] = []
     i = 0
-    while i < len(raw_text):
-        if i + 1 < len(raw_text) and raw_text[i : i + 2] == "//":
-            while i < len(raw_text) and raw_text[i] != "\n":
-                i += 1
-            if i < len(raw_text):
-                i += 1
-            continue
-        mapping.append(i)
-        i += 1
+    for comment in SCORE_COMMENT.finditer(raw_text):
+        mapping.extend(range(i, comment.start()))
+        i = comment.end()
+    mapping.extend(range(i, len(raw_text)))
     return mapping
 
 
@@ -50,8 +46,8 @@ class Diagnostic:
 
 def _pos_to_line_col(text: str, pos: int) -> tuple[int, int]:
     """将字符位置转换为 (行号, 列号)，从 1 开始"""
-    lines = text[:pos].split("\n")
-    return len(lines), len(lines[-1]) + 1
+    pos = max(0, min(pos, len(text)))
+    return text.count("\n", 0, pos) + 1, pos - text.rfind("\n", 0, pos)
 
 
 def _check_bar_duration(text: str, score) -> list[Diagnostic]:
@@ -182,16 +178,20 @@ def _check_bar_duration(text: str, score) -> list[Diagnostic]:
 def _check_unrecognized(text: str) -> list[Diagnostic]:
     """检查无法识别的音符或记号"""
     diags: list[Diagnostic] = []
-    lines = text.split("\n")
-    for line_no, line in enumerate(lines, 1):
+    offset = 0
+    for line_no, line in enumerate(text.split("\n"), 1):
+        line_start_pos = offset
+        offset += len(line) + 1
+        # Only a digit above 8 can trigger these diagnostics.
+        if "9" not in line and line.isascii():
+            continue
         if "//" in line:
             line = line[: line.index("//")].rstrip()
         stripped = line.strip()
         if stripped.startswith("\\"):
             continue
         content = stripped[1:].lstrip() if stripped.startswith("&") else line
-        col_offset = len(line) - len(content) + 1
-        line_start_pos = sum(len(ln) + 1 for ln in lines[: line_no - 1])
+        col_offset = line.index(content) + 1
         depth = 0
         i = 0
         while i < len(content):
@@ -218,27 +218,27 @@ def _check_unrecognized(text: str) -> list[Diagnostic]:
                 start_p = line_start_pos + (col_offset - 1) + i
                 end_p = start_p + len(tok)
                 if re.match(r"^[#b^.]*9([.-_~/]|$)", tok):
-                    diags.append(Diagnostic(line_no, col_offset + i + 1, f"无法识别的音符「{tok}」：简谱仅支持 1-7", "warning", start_p, end_p))
+                    diags.append(Diagnostic(line_no, col_offset + i, f"无法识别的音符「{tok}」：简谱仅支持 1-7", "warning", start_p, end_p))
                 elif re.match(r"^[#b^.]*\d", tok):
                     num = re.search(r"\d", tok)
                     if num:
                         d = int(tok[num.start()])
                         if d > 8:
-                            diags.append(Diagnostic(line_no, col_offset + i + num.start() + 1, f"无法识别的音符「{tok}」：简谱仅支持 0-7，8 表示重复上小节", "warning", start_p, end_p))
+                            diags.append(Diagnostic(line_no, col_offset + i + num.start(), f"无法识别的音符「{tok}」：简谱仅支持 0-7，8 表示重复上小节", "warning", start_p, end_p))
             i = j
     return diags
 
 
 VOICEVOX_UNREACHABLE_MSG = "VOICEVOX 引擎未连接：请确认 voicevox_engine 已启动（默认端口 50021）"
+_VOICEVOX_LYRICS = re.compile(r"\\lyrics\{[^{}]*\}\{\d+\}\{\s*([+-]?\d+)\s*\}", re.I)
 
 
 def _has_voicevox_usage(text: str) -> bool:
-    """内容是否包含 \\lyrics 或 \\tts 的 voice_id（会用到 VOICEVOX）"""
-    # \lyrics{syllables}{part}{voice_id} 需至少 {part}{voice_id}
-    if re.search(r"\\lyrics\{[^{}]*\}\{\d+\}\{[^{}]+\}", text, re.I):
+    """只有使用数字音色 ID 的歌唱和朗读需要连接 VOICEVOX。"""
+    if _VOICEVOX_LYRICS.search(text):
         return True
     # \tts{text}{lang}{voice_id} 需 {lang}{voice_id}
-    if re.search(r"\\tts\{[^{}]*\}\{[^{}]+\}\{[^{}]+\}", text, re.I):
+    if re.search(r"\\tts\{[^{}]*\}\{[^{}]+\}\{\s*[+-]?\d+\s*\}", text, re.I):
         return True
     return False
 
@@ -268,6 +268,12 @@ def _check_voicevox_connection(text: str) -> tuple[list[Diagnostic], bool]:
 def _check_lyrics_singing_support(text: str, score: ParsedScore) -> list[Diagnostic]:
     """检查 \\lyrics 中的 voice_id 是否支持歌唱。连接不上引擎时静默跳过。"""
     diags: list[Diagnostic] = []
+    voice_ids = [
+        voice_id for section in score.section_lyrics
+        for _, _, voice_id, _, _ in section if isinstance(voice_id, int)
+    ]
+    if not voice_ids:
+        return diags
     try:
         from src.voice.voicevox_client import fetch_singers, VOICEVOX_BASE
     except ImportError:
@@ -279,20 +285,15 @@ def _check_lyrics_singing_support(text: str, score: ParsedScore) -> list[Diagnos
     singing_ids = {st.get("id") for s in singers for st in s.get("styles", []) if st.get("id") is not None}
     if not singing_ids:
         return diags
-    section_lyrics = getattr(score, "section_lyrics", None) or []
-    unsupported: list[int] = []
-    for sec in section_lyrics:
-        for _part_idx, _syllables, voice_id, _melody, *_ in sec:
-            if voice_id is not None and voice_id not in singing_ids and voice_id not in unsupported:
-                unsupported.append(voice_id)
-    if not unsupported:
+    unsupported = next((v for v in voice_ids if v not in singing_ids), None)
+    if unsupported is None:
         return diags
-    m = re.search(r"\\lyrics\{[^{}]*\}(?:\{\d+\})?(?:\{[^{}]+})?(?:\{[01]})?\s*", text, re.I)
+    m = next((m for m in _VOICEVOX_LYRICS.finditer(text) if m.group(1) == str(unsupported)), None)
     if m:
         line, col = _pos_to_line_col(text, m.start())
         diags.append(Diagnostic(
             line, col,
-            f"所选音色（style_id: {unsupported[0]}）不支持歌唱，将使用默认歌唱角色。请查阅VOICEVOX面板。",
+            f"所选音色（style_id: {unsupported}）不支持歌唱，将使用默认歌唱角色。请查阅VOICEVOX面板。",
             "warning",
             m.start(),
             m.end(),
@@ -444,12 +445,7 @@ def _check_unparseable_brackets(
 ) -> list[Diagnostic]:
     """检查展开后文本中无法解析的方括号内容，视为错误。"""
     diags: list[Diagnostic] = []
-    lines = expanded.split("\n")
-    line_starts: list[int] = []
-    pos = 0
-    for ln in lines:
-        line_starts.append(pos)
-        pos += len(ln) + 1
+    valid = {}
 
     def expanded_pos_to_raw(exp_pos: int) -> int:
         if exp_pos >= len(expanded_to_stripped):
@@ -464,15 +460,13 @@ def _check_unparseable_brackets(
         if not inner:
             continue
         exp_start, exp_end = m.start(), m.end()
-        line_no = 1
-        for i, ls in enumerate(line_starts):
-            if exp_start >= ls:
-                line_no = i + 1
-        line_start = line_starts[line_no - 1] if line_no <= len(line_starts) else 0
-        line_content = expanded[line_start:].split("\n")[0] if line_start < len(expanded) else ""
+        line_start = expanded.rfind("\n", 0, exp_start) + 1
         prefix = expanded[line_start:exp_start]
         at_line_start = not any(c in prefix for c in "|()0123456789")
-        if not _is_valid_bracket_content(inner, at_line_start, tonality_offset):
+        key = inner, at_line_start
+        if key not in valid:
+            valid[key] = _is_valid_bracket_content(inner, at_line_start, tonality_offset)
+        if not valid[key]:
             raw_start = expanded_pos_to_raw(exp_start)
             raw_end = expanded_pos_to_raw(exp_end - 1) + 1
             line, col = _pos_to_line_col(text, raw_start)
@@ -487,16 +481,15 @@ def _check_unparseable_brackets(
 
 
 def _check_fullwidth(text: str) -> list[Diagnostic]:
-    """检查全角字符"""
+    """只检查谱面，允许在注释和声部名中使用全角标点。"""
     diags: list[Diagnostic] = []
-    lines = text.split("\n")
-    for line_no, line in enumerate(lines, 1):
-        line_start = sum(len(ln) + 1 for ln in lines[: line_no - 1])
-        for col, c in enumerate(line, 1):
-            code = ord(c)
-            if (0xFF01 <= code <= 0xFF5E) or (0xFF10 <= code <= 0xFF19) or code == 0x3000:
-                pos = line_start + col - 1
-                diags.append(Diagnostic(line_no, col, f"全角字符「{c}」", "warning", pos, pos + 1))
+    line_start = 0
+    for line_no, line in enumerate(text.split("\n"), 1):
+        for match in re.finditer(r"[\uFF01-\uFF5E\u3000]", line.partition("//")[0]):
+            col, c = match.start() + 1, match[0]
+            pos = line_start + col - 1
+            diags.append(Diagnostic(line_no, col, f"全角字符「{c}」", "warning", pos, pos + 1))
+        line_start += len(line) + 1
     return diags
 
 
@@ -526,7 +519,7 @@ def _map_expanded_pos_to_raw(
     return stripped_to_raw[stripped_idx]
 
 
-def validate(text: str) -> tuple[ParsedScore | None, list[Diagnostic]]:
+def validate(text: str, *, previous: ParsedScore | None = None) -> tuple[ParsedScore | None, list[Diagnostic]]:
     """
     负责解析入口：调用 parser，捕获 ParseError，收集错误与警告。
     返回 (ParsedScore | None, list[Diagnostic])。
@@ -545,7 +538,7 @@ def validate(text: str) -> tuple[ParsedScore | None, list[Diagnostic]]:
     diags.extend(_check_unparseable_brackets(text, expanded, expanded_to_stripped, stripped_to_raw, tonality_offset))
 
     try:
-        score = _parse(expanded, expand_defines=False)
+        score = _parse(expanded, expand_defines=False, previous=previous)
     except ParseError as e:
         start_pos = e.start_pos
         end_pos = e.end_pos
@@ -567,21 +560,19 @@ def validate(text: str) -> tuple[ParsedScore | None, list[Diagnostic]]:
         return None, diags
 
     if score:
-        mapping = _build_stripped_to_raw_mapping(text)
-        bar_diags = _check_bar_duration(expanded, score)
-        for d in bar_diags:
+        music_diags = _check_bar_duration(expanded, score) + _check_instrument_range(score, expanded)
+        for d in music_diags:
             if d.start_pos is not None and d.end_pos is not None:
                 raw_start = _map_expanded_pos_to_raw(d.start_pos, expanded_to_stripped, stripped_to_raw)
                 raw_end = _map_expanded_pos_to_raw(d.end_pos - 1, expanded_to_stripped, stripped_to_raw) + 1
                 d.start_pos = raw_start
                 d.end_pos = raw_end
                 d.line, d.column = _pos_to_line_col(text, raw_start)
-        diags.extend(bar_diags)
-        conn_diags, connected = _check_voicevox_connection(text)
+        diags.extend(music_diags)
+        conn_diags, connected = _check_voicevox_connection(expanded)
         diags.extend(conn_diags)
         if connected:
             diags.extend(_check_lyrics_singing_support(text, score))
-        diags.extend(_check_instrument_range(score, expanded))
     diags.extend(_check_unrecognized(text))
     diags.extend(_check_fullwidth(text))
     diags.sort(key=lambda d: (d.line, d.column))

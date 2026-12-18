@@ -17,12 +17,10 @@ _SETTINGS_FILENAME = "app_settings.json"
 
 
 def _locales_dir() -> Path:
-    """locales 目录：开发时用 src/locales，打包后用 app_root/locales"""
-    try:
-        from src.utils.frozen_path import get_app_root
-        return get_app_root() / "src" / "locales"
-    except Exception:
-        return Path(__file__).resolve().parent.parent / "locales"
+    """优先读取应用目录中的翻译，打包后回退到内置文件。"""
+    from src.utils.frozen_path import get_app_root
+    external = get_app_root() / "src" / "locales"
+    return external if external.is_dir() else Path(__file__).resolve().parent.parent / "locales"
 
 _translations: dict[str, dict[str, str]] = {}
 _current_lang = "zh"

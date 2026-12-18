@@ -5,7 +5,9 @@
 import copy
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Literal, Optional
+
+from src.utils.track_visibility import SCORE_COMMENT
 
 
 class ParseError(Exception):
@@ -146,6 +148,12 @@ def _strip_instrument_tag(line: str) -> tuple[str, Optional[str]]:
     return rest, instrument
 
 
+SynthVVoice = Literal["sv:teto", "sv:gumi"]
+SYNTHV_VOICES: tuple[SynthVVoice, ...] = ("sv:teto", "sv:gumi")
+SingingVoice = int | Literal["teto"] | SynthVVoice
+LyricsEntry = tuple[int, list[str], SingingVoice | None, int, int]
+
+
 @dataclass
 class ParsedScore:
     settings: GlobalSettings
@@ -153,8 +161,11 @@ class ParsedScore:
     sections: list[list[Part]] = field(default_factory=list)  # 篇章列表，每篇章 & 数量相同
     section_settings: list[GlobalSettings] = field(default_factory=list)  # 每篇章的独立设定（覆盖前面的）
     section_tts: list[list[TTSEvent]] = field(default_factory=list)  # 每篇章前的 TTS，section_tts[i] 在 section i 之前播放
-    section_lyrics: list[list[tuple[int, list[str], Optional[int], int, int]]] = field(default_factory=list)  # 每篇章的 \lyrics{(part_index, syllables, voice_id?, melody_part, volume)}
+    section_lyrics: list[list[LyricsEntry]] = field(default_factory=list)  # 每篇章的 (part_index, syllables, voice_id, melody_part, volume)
     section_part_instruments: list[dict[int, str]] = field(default_factory=list)  # 每篇章每声部的乐器，part_index -> instrument
+    # Optional read-only editor snapshots share unchanged parts. Public parses
+    # without a previous snapshot still return completely independent scores.
+    _part_keys: list[list[tuple]] = field(default_factory=list, repr=False, compare=False)
 
 
 def _copy_settings(s: GlobalSettings) -> GlobalSettings:
@@ -336,7 +347,8 @@ def _check_brackets_raise(text: str) -> None:
     """检查 [ ] ( ) 是否配对，否则抛出 ParseError"""
     stack_sq: list[int] = []
     stack_paren: list[int] = []
-    for i, c in enumerate(text):
+    for match in re.finditer(r"[][()]", text):
+        i, c = match.start(), match[0]
         if c == "[":
             stack_sq.append(i)
         elif c == "]":
@@ -539,6 +551,20 @@ def _parse_notation_scope(
         midi = _simplified_to_midi(num, oct_final, acc, tonality_offset)
         return NoteEvent(midi=midi, duration_beats=dur, volume=volume, arpeggio=apply_arpeggio, distortion=distortion)
 
+    def parse_chord(parts: list[str]) -> tuple[list[int], float]:
+        """和弦共用末音的时值后缀。保留旧谱在前几个音写延长线的用法。"""
+        midis = []
+        duration = base_duration
+        for index, part in enumerate(parts):
+            note = parse_note_token(part.lstrip("~"), part_octave, 0)
+            if isinstance(note, NoteEvent):
+                midis.append(note.midi)
+                if index == len(parts) - 1 and "_" in part:
+                    duration = note.duration_beats
+                else:
+                    duration = max(duration, note.duration_beats)
+        return midis, duration
+
     bar_accidentals: dict[int, int] = {}  # 小节内各音级的临时升降号：1-7 -> 0/1/-1/2
 
     def parse_accidental(tok: str) -> int:
@@ -589,7 +615,7 @@ def _parse_notation_scope(
             i += 1
             continue
         # 小节线
-        if content[i] == "|":
+        if content[i] == "|" and not content.startswith("|:", i):
             flush_bar()
             i += 1
             continue
@@ -970,7 +996,7 @@ def _parse_notation_scope(
             elif prev_bars:
                 src_bar = prev_bars[-1]
             if src_bar:
-                current_bar = BarContent(events=[e for e in src_bar.events])
+                current_bar = BarContent(events=copy.deepcopy(src_bar.events))
                 bar_beats = sum(
                     e.duration_beats for e in current_bar.events
                     if isinstance(e, (NoteEvent, ChordEvent, RestEvent))
@@ -980,6 +1006,8 @@ def _parse_notation_scope(
         # 收集 token（不含行内歌词括号）
         j = i
         while j < n and content[j] not in " \t\n|[]()":
+            if content.startswith(":|", j):
+                break
             j += 1
         tok = content[i:j]
         i = j
@@ -1016,133 +1044,53 @@ def _parse_notation_scope(
                     last.duration_beats /= 2
                     bar_beats -= getattr(last, "duration_beats", 0)
             continue
-        # ~ 连音线：两个音符都渲染，用连音弧线连接（可连到上一个小节）
-        if tok.startswith("~"):
-            tok = tok[1:]  # 仅去掉首 ~，保留 .5 等八度点
-            last_ev = current_bar.events[-1] if current_bar.events else None
-            last_in_current = last_ev is not None
-            if last_ev is None and bars:
-                prev_bar = bars[-1]
-                if prev_bar.events:
-                    last_ev = prev_bar.events[-1]
-            add_dur = base_duration
-            if "/" in tok or "／" in tok:
-                tok = tok.replace("／", "/")
-                parts = tok.split("/")
-                chord = []
-                max_dur = base_duration
-                for p in parts:
-                    p_clean = p.lstrip("~")  # 每部分可带 ~，如 ~1 表示 1
-                    ev = parse_note_token(p_clean, part_octave, 0)
-                    if ev and isinstance(ev, NoteEvent):
-                        chord.append(ev.midi)
-                        max_dur = max(max_dur, ev.duration_beats)
-                add_dur = max_dur  # 连音和弦取各音最大时值（支持 ~.5/~1--- 等）
-                if tok.rstrip().endswith("_"):
-                    add_dur = base_duration / 2  # ~2/5/7_ 整和弦为八分
-                acc_tok = _any_accidental_in_tokens(parts) if harmony != 0 else None
-                if acc_tok:
-                    pos = content.rfind(acc_tok, 0, i + len(tok) + 1)
-                    if pos < 0:
-                        pos = i
-                    line, col = _pos_to_line_col(content, pos)
-                    raise ParseError(line, col, "和声记号 [+3][-3][+5][-5] 不可用于含升降号的音符", pos, pos + len(acc_tok))
-                chord_midis = add_harmony(chord, harmony, i)  # [-3] 等和声作用于连音和弦
-                if chord_midis and last_ev is not None:
-                    last_ev.tied_to_next = True
-                    tied_midis = [m for m in chord_midis if m in getattr(last_ev, "midis", [last_ev.midi] if hasattr(last_ev, "midi") else [])]
-                    dist_tie = getattr(last_ev, "distortion", distortion)
-                    new_ev = ChordEvent(midis=chord_midis, duration_beats=add_dur, volume=last_ev.volume, lyric=inline_lyric, tied_from_prev=True, tied_from_prev_midis=tied_midis, arpeggio=get_arpeggio_for_event(), distortion=dist_tie)
-                    current_bar.events.append(new_ev)
-                    bar_beats += add_dur
-                    if last_in_current:
-                        tie_target_ev = None
-                        tie_target_bar = None
-                    else:
-                        tie_target_ev = new_ev
-                        tie_target_bar = current_bar
-            else:
-                ev = parse_note_token(tok, part_octave, 0)
-                if ev and isinstance(ev, NoteEvent) and last_ev is not None:
-                    add_dur = ev.duration_beats
-                    # 仅同音高时连音；[-3] 等和声作用域内需输出 ChordEvent 以正确匹配
-                    if isinstance(last_ev, NoteEvent) and last_ev.midi == ev.midi:
-                        last_ev.tied_to_next = True
-                        new_ev = NoteEvent(midi=ev.midi, duration_beats=add_dur, volume=ev.volume, lyric=inline_lyric, tied_from_prev=True, arpeggio=get_arpeggio_for_event(), distortion=getattr(ev, "distortion", distortion))
-                        current_bar.events.append(new_ev)
-                        bar_beats += add_dur
-                        if last_in_current:
-                            tie_target_ev = None
-                            tie_target_bar = None
-                        else:
-                            tie_target_ev = new_ev
-                            tie_target_bar = current_bar
-                    elif isinstance(last_ev, ChordEvent) and ev.midi in last_ev.midis:
-                        last_ev.tied_to_next = True
-                        midis = add_harmony([ev.midi], harmony, i)
-                        tied_midis = [m for m in midis if m in last_ev.midis]
-                        new_ev = ChordEvent(midis=midis, duration_beats=add_dur, volume=last_ev.volume, lyric=inline_lyric, tied_from_prev=True, tied_from_prev_midis=tied_midis, arpeggio=get_arpeggio_for_event(), distortion=getattr(last_ev, "distortion", distortion))
-                        current_bar.events.append(new_ev)
-                        bar_beats += add_dur
-                        if last_in_current:
-                            tie_target_ev = None
-                            tie_target_bar = None
-                        else:
-                            tie_target_ev = new_ev
-                            tie_target_bar = current_bar
-                elif ev and isinstance(ev, RestEvent):
-                    current_bar.events.append(ev)
-                    bar_beats += ev.duration_beats
-                    tie_target_ev = None
-                    tie_target_bar = None
-            continue
-        # 和弦 1/3/5（每个音可单独带升降号）；末尾 _ 表示四分除以2=八分；支持全角／
-        if "/" in tok or "／" in tok:
-            tok = tok.replace("／", "/")
-            parts = tok.split("/")
-            acc_tok = _any_accidental_in_tokens(parts) if harmony != 0 else None
-            if acc_tok:
-                pos = content.rfind(acc_tok, 0, i + len(tok) + 1)
-                if pos < 0:
-                    pos = i
-                line, col = _pos_to_line_col(content, pos)
-                raise ParseError(line, col, "和声记号 [+3][-3][+5][-5] 不可用于含升降号的音符", pos, pos + len(acc_tok))
-            chord_midis = []
-            max_dur = base_duration
-            for p in parts:
-                ev = parse_note_token(p, part_octave, 0)
-                if ev and isinstance(ev, NoteEvent):
-                    chord_midis.append(ev.midi)
-                    max_dur = max(max_dur, ev.duration_beats)
-            # 和弦末尾 _（如 3/5_）表示整和弦为八分
-            if tok.rstrip().endswith("_"):
-                max_dur = base_duration / 2
-            chord_midis = add_harmony(chord_midis, harmony, i)
-            if chord_midis:
-                current_bar.events.append(ChordEvent(midis=chord_midis, duration_beats=max_dur, volume=volume, lyric=inline_lyric, arpeggio=get_arpeggio_for_event(), distortion=distortion))
-                bar_beats += max_dur
-                tie_target_ev = None
-                tie_target_bar = None
-            continue
-        # 单音
-        if harmony != 0 and _has_accidental(tok):
-            line, col = _pos_to_line_col(content, i)
-            raise ParseError(line, col, "和声记号 [+3][-3][+5][-5] 不可用于含升降号的音符", i, i + len(tok))
-        acc = parse_accidental(tok)
-        ev = parse_note_token(tok, part_octave, acc, apply_arpeggio=get_arpeggio_for_event())
-        if ev:
-            if isinstance(ev, RestEvent):
-                current_bar.events.append(ev)
-                bar_beats += ev.duration_beats
-            else:
-                midis = add_harmony([ev.midi], harmony, i)
-                if len(midis) == 1:
-                    current_bar.events.append(NoteEvent(midi=midis[0], duration_beats=ev.duration_beats, volume=ev.volume, lyric=inline_lyric, arpeggio=getattr(ev, "arpeggio", False), distortion=getattr(ev, "distortion", distortion)))
-                else:
-                    current_bar.events.append(ChordEvent(midis=midis, duration_beats=ev.duration_beats, volume=ev.volume, lyric=inline_lyric, arpeggio=getattr(ev, "arpeggio", False), distortion=getattr(ev, "distortion", distortion)))
-                bar_beats += ev.duration_beats
-            tie_target_ev = None
-            tie_target_bar = None
+        # 单音、和弦与连音共用时值和临时升降号规则。
+        tie = tok.startswith("~")
+        if tie:
+            tok = tok[1:]
+        tok = tok.replace("／", "/")
+        parts = tok.split("/")
+        if harmony != 0 and _any_accidental_in_tokens(parts):
+            pos = max(0, j - len(tok))
+            line, col = _pos_to_line_col(content, pos)
+            raise ParseError(line, col, "和声记号 [+3][-3][+5][-5] 不可用于含升降号的音符", pos, j)
+        if len(parts) > 1:
+            midis, dur = parse_chord(parts)
+            if not midis:
+                continue
+        else:
+            event = parse_note_token(tok, part_octave, parse_accidental(tok))
+            if event is None:
+                continue
+            if isinstance(event, RestEvent):
+                current_bar.events.append(event)
+                bar_beats += event.duration_beats
+                tie_target_ev = tie_target_bar = None
+                continue
+            midis, dur = [event.midi], event.duration_beats
+        midis = add_harmony(midis, harmony, i)
+        if len(midis) > 1:
+            event = ChordEvent(midis=midis, duration_beats=dur, volume=volume, lyric=inline_lyric,
+                               arpeggio=get_arpeggio_for_event(), distortion=distortion)
+        else:
+            event = NoteEvent(midi=midis[0], duration_beats=dur, volume=volume, lyric=inline_lyric,
+                              arpeggio=get_arpeggio_for_event(), distortion=distortion)
+        tie_target_ev = tie_target_bar = None
+        if tie:
+            previous = current_bar.events or (bars[-1].events if bars else [])
+            last = previous[-1] if previous else None
+            # 插入休止、改音高或单独试听时，找不到同音前件就从这里起音。
+            if isinstance(last, (NoteEvent, ChordEvent)):
+                pitches = [last.midi] if isinstance(last, NoteEvent) else last.midis
+                shared = [m for m in midis if m in pitches]
+                if shared:
+                    last.tied_to_next = event.tied_from_prev = True
+                    if isinstance(event, ChordEvent):
+                        event.tied_from_prev_midis = shared
+                    if not current_bar.events:
+                        tie_target_ev, tie_target_bar = event, current_bar
+        current_bar.events.append(event)
+        bar_beats += dur
 
     if current_bar.events or bar_beats > 0 or current_bar.dc or current_bar.fine:
         bars.append(current_bar)
@@ -1186,7 +1134,7 @@ def _parse_part_line(
 
 def _bracket_depth(s: str) -> int:
     """计算字符串末尾的括号深度（[ ( 为 +1，] ) 为 -1）"""
-    return sum(1 for c in s if c in "[(") - sum(1 for c in s if c in "])")
+    return s.count("[") + s.count("(") - s.count("]") - s.count(")")
 
 
 def _merge_part_lines(lines: list[str]) -> list[str]:
@@ -1206,7 +1154,7 @@ def _merge_part_lines(lines: list[str]) -> list[str]:
         j = i + 1
         while depth != 0 and j < len(lines):
             content += "\n" + lines[j]
-            depth = _bracket_depth(content)
+            depth += _bracket_depth(lines[j])
             j += 1
         merged.append(content)
         i = j
@@ -1222,23 +1170,17 @@ def _split_sections(text: str) -> list[list[str]]:
     depth = 0
     blocks: list[str] = []
     start = 0
-    i = 0
-    n = len(text)
-    while i < n:
-        if i < n - 1 and text[i] == "\n" and text[i + 1] == "\n" and depth == 0:
-            chunk = text[start:i].strip()
+    for match in re.finditer(r"\n\n|[][()]", text):
+        token = match[0]
+        if token == "\n\n" and depth == 0:
+            chunk = text[start:match.start()].strip()
             if chunk:
                 blocks.append(chunk)
-            i += 2
-            while i < n and text[i] in "\n\t ":
-                i += 1
-            start = i
-            continue
-        if text[i] in "[(":
+            start = match.end()
+        elif token in "[(":
             depth += 1
-        elif text[i] in "])":
+        elif token in "])":
             depth -= 1
-        i += 1
     chunk = text[start:].strip()
     if chunk:
         blocks.append(chunk)
@@ -1264,38 +1206,57 @@ def _split_sections(text: str) -> list[list[str]]:
         sections.append((block, part_lines))
     return sections
 
-def _extract_lyrics(content: str) -> tuple[str, list[tuple[int, list[str], Optional[int], int, int]]]:
+
+def _check_synthv_voices(text: str) -> None:
+    """在分段前定位错误的 sv: 参数，避免误回退到乐器或在线 TTS。"""
+    pattern = r"\\(lyrics|tts)\{[^{}]*\}(?:\{([^{}]*)\})?\{(\s*sv\s*[:：][^{}]*)\}"
+    for m in re.finditer(pattern, text, re.I):
+        voice = m.group(3).strip().lower()
+        if m.group(1).lower() == "tts":
+            message = r"Synthesizer V 仅支持歌唱，请在 \lyrics 中指定歌手。"
+        elif not (m.group(2) or "").isdigit():
+            message = r"请在歌手前指定声部编号，例如 \lyrics{あ}{0}{sv:teto}。"
+        elif voice not in SYNTHV_VOICES:
+            message = f"无法识别 Synthesizer V 歌手「{voice}」，请填写 sv:teto 或 sv:gumi。"
+        else:
+            continue
+        start, end = m.span(3)
+        line, col = _pos_to_line_col(text, start)
+        raise ParseError(line, col, message, start, end)
+
+
+LYRICS_PATTERN = re.compile(
+    r"\\lyrics\{([^{}]*)\}(?:\{(\d+)\})?(?:\{([^{}]*)\})?(?:\{(\d+)\})?(?:\{(\d+)\})?", re.I,
+)
+
+
+def _extract_lyrics(content: str) -> tuple[str, list[LyricsEntry]]:
     """
     从 content 中提取 \\lyrics{...}、\\lyrics{...}{part_index}、\\lyrics{...}{part_index}{voice_id}、
     \\lyrics{...}{part_index}{voice_id}{melody}、\\lyrics{...}{part_index}{voice_id}{melody}{volume}。
     返回 (剩余内容, [(part_index, syllables, voice_id, melody_part, volume)])。
-    melody_part: 0=第一音旋律 1=第二音旋律（和声时）
+    melody_part: 同一声部内按书写顺序从 0 编号的和弦音，各自独立消耗音节。
     volume: 音量 0–150，默认 60，>100 可做提升
     """
-    result: list[tuple[int, list[str], Optional[int], int, int]] = []
+    result: list[LyricsEntry] = []
     rest = content
 
     def replacer(m: re.Match) -> str:
         text = m.group(1).strip()
         part_str = m.group(2)
-        voice_str = m.group(3)
+        voice_str = (m.group(3) or "").strip().lower()
         melody_str = m.group(4)
         volume_str = m.group(5)
         part_index = int(part_str.strip()) if part_str else 0
-        voice_id = None
-        if voice_str:
+        voice_id: SingingVoice | None = None
+        if voice_str == "teto" or voice_str in SYNTHV_VOICES:
+            voice_id = voice_str
+        elif voice_str:
             try:
-                voice_id = int(voice_str.strip())
+                voice_id = int(voice_str)
             except ValueError:
                 pass
-        melody_part = 0
-        if melody_str is not None:
-            try:
-                melody_part = int(melody_str.strip())
-                if melody_part not in (0, 1):
-                    melody_part = 0
-            except ValueError:
-                pass
+        melody_part = int(melody_str) if melody_str else 0
         volume = 60
         if volume_str is not None:
             try:
@@ -1304,12 +1265,11 @@ def _extract_lyrics(content: str) -> tuple[str, list[tuple[int, list[str], Optio
             except ValueError:
                 pass
         syllables = [s.strip() for s in text.split("/") if s.strip()]
-        if syllables:
+        if syllables or voice_id is not None:
             result.append((part_index, syllables, voice_id, melody_part, volume))
         return ""
 
-    pattern = re.compile(r"\\lyrics\{([^{}]*)\}(?:\{(\d+)\})?(?:\{([^{}]+)\})?(?:\{([01])\})?(?:\{(\d+)\})?\s*", re.I)
-    new_content = pattern.sub(replacer, rest)
+    new_content = LYRICS_PATTERN.sub(replacer, rest)
     return new_content, result
 
 
@@ -1349,11 +1309,13 @@ def _settings_to_duration(settings: GlobalSettings) -> tuple[float, float]:
 
 def _strip_comments(text: str) -> str:
     """移除 // 单行注释（同 Java），解析时忽略注释内容"""
-    return re.sub(r"//[^\n]*", "", text)
+    return SCORE_COMMENT.sub("", text)
 
 
 def _extract_and_expand_defines(text: str) -> str:
     """提取 \\define 并展开，返回展开后的文本。"""
+    if r"\define{" not in text.lower():
+        return text
     expanded, _ = _extract_and_expand_defines_with_mapping(text)
     return expanded
 
@@ -1406,12 +1368,13 @@ def _extract_and_expand_defines_with_mapping(stripped_text: str) -> tuple[str, l
     return expanded, expanded_to_stripped
 
 
-def parse(text: str, expand_defines: bool = True) -> ParsedScore:
+def parse(text: str, expand_defines: bool = True, *, previous: ParsedScore | None = None) -> ParsedScore:
     if expand_defines:
         text = _strip_comments(text)
         text = _extract_and_expand_defines(text)
     settings, rest = _parse_global(text)
     _check_brackets_raise(text)
+    _check_synthv_voices(text)
     sections_raw = _split_sections(rest)
     if not sections_raw and rest.strip():
         base_duration, beats_per_bar = _settings_to_duration(settings)
@@ -1428,18 +1391,18 @@ def parse(text: str, expand_defines: bool = True) -> ParsedScore:
         return ParsedScore(settings=settings, parts=[], sections=[], section_settings=[], section_part_instruments=[])
 
     sections: list[list[Part]] = []
+    part_keys = []
     section_settings_list: list[GlobalSettings] = []
     section_tts_list: list[list[TTSEvent]] = []
-    section_lyrics_list: list[list[tuple[int, list[str], Optional[int], int, int]]] = []
+    section_lyrics_list: list[list[LyricsEntry]] = []
     section_part_instruments_list: list[dict[int, str]] = []
     pending_tts: list[TTSEvent] = []
     inherit = settings
 
-    for block_str, _ in sections_raw:
+    for block_str, raw_parts in sections_raw:
         # TTS 仅可插入篇章之间：若块仅含 \tts（无小节线、无 & 旋律），提取并等待下一篇章
         tts_events = _extract_tts(block_str)
-        part_lines_check = _merge_part_lines(block_str.split("\n"))
-        if tts_events and "|" not in block_str and not part_lines_check:
+        if tts_events and "|" not in block_str and not raw_parts:
             pending_tts.extend(tts_events)
             # 仍解析全局设定以更新 inherit（如 \tonality 等）
             sec_settings, _ = _parse_global(block_str, inherit)
@@ -1468,10 +1431,7 @@ def parse(text: str, expand_defines: bool = True) -> ParsedScore:
         pending_tts = []
 
         # 上一篇章各声部的 bars，供 |8| 跨篇章重复
-        prev_bars_per_part: list[list[BarContent]] = []
-        if sections:
-            n_prev_parts = max(len(p) for p in sections)
-            prev_bars_per_part = [sections[-1][pi].bars if pi < len(sections[-1]) else [] for pi in range(n_prev_parts)]
+        prev_bars_per_part = [p.bars for p in sections[-1]] if sections else []
 
         # 继承上一篇章的乐器；[cello] 等标记对当前行及后续篇章同声部生效
         part_instruments: dict[int, str] = {}
@@ -1480,6 +1440,8 @@ def parse(text: str, expand_defines: bool = True) -> ParsedScore:
             part_instruments = {i: section_part_instruments_list[-1].get(i, "grand_piano") for i in range(n_prev)}
 
         sec_parts: list[Part] = []
+        keys = []
+        si = len(sections)
         for part_idx, line in enumerate(part_lines):
             if line.strip().startswith("&"):
                 line = line.strip()[1:].lstrip()
@@ -1507,19 +1469,26 @@ def parse(text: str, expand_defines: bool = True) -> ParsedScore:
             if inst_tag:
                 part_instruments[part_idx] = inst_tag
             # 鼓不受 tonality 控制，始终用 C 大调映射
-            effective_tonality = 0 if inst_tag == "drums" else tonality_offset
+            effective_tonality = 0 if part_instruments.get(part_idx) == "drums" else tonality_offset
             prev_bars = prev_bars_per_part[part_idx] if part_idx < len(prev_bars_per_part) else None
-            part, _ = _parse_part_line(
-                line, base_duration, beats_per_bar, sec_settings.no_bar_check, effective_tonality, prev_bars,
-            )
+            key = (line, base_duration, beats_per_bar, sec_settings.no_bar_check, effective_tonality)
+            # An 8 can refer to the last bar of the preceding section.
+            if (previous is not None and si < len(previous._part_keys)
+                    and part_idx < len(previous._part_keys[si]) and key == previous._part_keys[si][part_idx]
+                    and not re.search(r"8(?=[ \t\n|)]|$)", line)):
+                part = previous.sections[si][part_idx]
+            else:
+                part, _ = _parse_part_line(*key, prev_bars)
             if part.bars:
                 sec_parts.append(part)
+                keys.append(key)
 
         if sec_parts:
             for part_idx in range(len(sec_parts)):
                 if part_idx not in part_instruments:
                     part_instruments[part_idx] = "grand_piano"
             sections.append(sec_parts)
+            part_keys.append(keys)
             section_settings_list.append(sec_settings)
             section_lyrics_list.append(block_lyrics)
             section_part_instruments_list.append(part_instruments)
@@ -1550,4 +1519,5 @@ def parse(text: str, expand_defines: bool = True) -> ParsedScore:
         section_tts=section_tts_list,
         section_lyrics=section_lyrics_list,
         section_part_instruments=section_part_instruments_list,
+        _part_keys=part_keys,
     )

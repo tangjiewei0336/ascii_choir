@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import Callable
 
 from src.core.preprocessor import expand_imports, LIB_DIR
+from src.ui import studio_theme as studio
 from src.utils.chord_completion import get_chord_suggestions
+
+TETO_LYRICS = r"\lyrics{あ/り/が/と/う}{0}{teto}{0}{60}"
+SV_TETO_LYRICS = r"\lyrics{そ/ら/に}{0}{sv:teto}{0}{60}"
+SV_GUMI_LYRICS = r"\lyrics{そ/ら/に}{0}{sv:gumi}{0}{60}"
 
 # 反斜杠命令补全：(名称, 插入内容, 光标偏移) 光标偏移为插入后从末尾回退字符数，便于编辑括号内
 BACKSLASH_COMMANDS = [
@@ -20,7 +25,10 @@ BACKSLASH_COMMANDS = [
     ("no_bar_check", "\\no_bar_check", None),
     ("import", "\\import{文件名}", 1),
     ("define", "\\define{名称}{内容}", 1),
-    ("lyrics", "\\lyrics{字/字}{0}{0}{0}", 1),
+    ("lyrics", "\\lyrics{字/字}{0}{0}{0}{60}", len("}{0}{0}{0}{60}")),
+    ("lyrics · UTAU Teto", TETO_LYRICS, len("}{0}{teto}{0}{60}")),
+    ("lyrics · SynthV Teto", SV_TETO_LYRICS, len("}{0}{sv:teto}{0}{60}")),
+    ("lyrics · SynthV GUMI", SV_GUMI_LYRICS, len("}{0}{sv:gumi}{0}{60}")),
     ("tts", "\\tts{文本}{zh}{0}", 1),
 ]
 
@@ -193,10 +201,11 @@ class AutocompletePopup:
             height=min(10, len(suggestions)),
             font=("", 11),
             selectmode=tk.SINGLE,
-            activestyle="none",
+            activestyle="none", bg=studio.PANEL, fg=studio.TEXT, bd=0,
+            selectbackground=studio.ACTIVE, selectforeground=studio.MINT,
             highlightthickness=0,
         )
-        scroll = tk.Scrollbar(self.popup, command=self.listbox.yview)
+        scroll = studio.Scrollbar(self.popup, command=self.listbox.yview)
         self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.listbox.configure(yscrollcommand=scroll.set)
@@ -353,7 +362,7 @@ class ChordAutocompletePopup:
         self.popup = tk.Toplevel(parent)
         self.popup.wm_overrideredirect(True)
         self.popup.wm_geometry("+0+0")
-        self.popup.configure(bg="#f0f0f0")
+        self.popup.configure(bg=studio.EDGE)
 
         # 用 Text 实现：和弦符号 + 将插入的音（灰色小字）
         self.text = tk.Text(
@@ -364,13 +373,15 @@ class ChordAutocompletePopup:
             wrap=tk.NONE,
             cursor="arrow",
             highlightthickness=0,
-            bg="#fafafa",
-            fg="#333",
+            bg=studio.PANEL, bd=0, padx=8, pady=5,
+            selectbackground=studio.ACTIVE, inactiveselectbackground=studio.ACTIVE,
+            selectforeground=studio.MINT,
+            fg=studio.TEXT,
         )
-        self.text.tag_configure("insert_part", foreground="#888", font=("", 9))
-        self.text.tag_configure("notes_part", foreground="#666", font=("", 9))
+        self.text.tag_configure("insert_part", foreground=studio.MINT, font=("", 9))
+        self.text.tag_configure("notes_part", foreground=studio.MUTED, font=("", 9))
         self.text.bind("<Key>", lambda e: "break")  # 禁止编辑，但保留焦点与点击
-        scroll = tk.Scrollbar(self.popup, command=self.text.yview)
+        scroll = studio.Scrollbar(self.popup, command=self.text.yview)
         self.text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.text.configure(yscrollcommand=scroll.set)

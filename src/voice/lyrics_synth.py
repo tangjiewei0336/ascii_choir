@@ -1,17 +1,21 @@
-"""
-Lyrics 歌声合成：将简谱音符与歌词转为 VOICEVOX 歌唱 API 格式并合成
-通过哈希缓存已生成的歌声，相同篇章直接加载缓存。
-"""
+"""按声部分配歌词，合成并混合 Synthesizer V、本地 Teto 和 VOICEVOX 歌声。"""
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
 import io
 import uuid
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import numpy as np
 import soundfile as sf
 
-from src.audio.audio_cache import cache_key_lyrics_from_parsed, get_cached_audio, save_audio_to_cache
-from src.core.parser import ParsedScore, NoteEvent, ChordEvent, RestEvent, BarContent
-from src.core.scheduler import _align_parts, _get_bar_duration
+from src.audio.audio_cache import cache_key_vocals, get_cached_audio, save_audio_to_cache
+from src.core.parser import ParsedScore, SingingVoice, SYNTHV_VOICES
+from src.core.lyrics import (
+    LyricReader, Syllable as _Syllable, is_hold_lyric as _is_hold_lyric,
+    japanese_pronunciation, load_lyrics,
+)
+from src.core.scheduler import _align_parts, _get_bar_duration, schedule_segments, ScheduledSegment
+from src.voice import teto_bank
 from src.voice.voicevox_client import (
     sing_frame_audio_query,
     frame_synthesis,
@@ -19,6 +23,35 @@ from src.voice.voicevox_client import (
     resolve_singing_style_id,
     VOICEVOX_BASE,
 )
+
+# 单个音符包含起始秒、时长、MIDI（休止为 None）、音节、音量。
+SingNote = tuple[float, float, Optional[int], str, int]
+
+
+class VoiceTrack(NamedTuple):
+    part: int
+    voice: SingingVoice
+    notes: list[SingNote]
+    melody: int = 0
+    # The first note carries a vowel across a section boundary.
+    legato: bool = False
+
+
+class VocalSection(NamedTuple):
+    parts: set[int]  # 所有人声声部，混伴奏时排除
+    tracks: list[VoiceTrack]  # 仍需逐段合成的经典 Teto / VOICEVOX
+    synthv_audio: np.ndarray | None
+
+
+def voice_cache_version(voices: Iterable[SingingVoice | None]) -> str:
+    """全曲和分轨缓存都要随实际使用的声库变化，普通曲谱不加载 Synthesizer V。"""
+    used = set(voices)
+    version = teto_bank.bank_version() if "teto" in used else ""
+    sv = [voice for voice in SYNTHV_VOICES if voice in used]
+    if sv:
+        from src.voice import synthv
+        version += "|sv:" + synthv.cache_version(sv)
+    return version
 
 
 def get_lyrics_part_index(score: ParsedScore, section_index: int) -> Optional[int]:
@@ -63,164 +96,127 @@ def has_lyrics_syllables(score: ParsedScore, section_index: int) -> bool:
     return False
 
 
-def _build_sing_notes_for_entry(
-    score: ParsedScore,
-    section_index: int,
-    part_idx: int,
-    voice_id: int,
-    melody_part: int,
-    part_queue: list[tuple[str, int]],  # (syllable, volume) 支持分段音量
-    max_duration_seconds: Optional[float] = None,
-) -> Optional[list[tuple[float, float, Optional[int], str, int]]]:
-    """为单个 (part_idx, voice_id, melody_part) 构建歌唱音符列表。返回 (st, dur, midi, lyric, volume)。"""
-    sections = score.sections or []
-    section_settings = score.section_settings or []
+def _part_tracks(
+    score: ParsedScore, seg: ScheduledSegment, part: int, queue: deque[_Syllable],
+    default_word: _Syllable | None = None,
+) -> list[VoiceTrack]:
+    """消费当前篇章的音节。每位歌手独立成轨，共用小节时间轴。"""
+    i = seg.section_index
+    settings = score.section_settings[i] if i < len(score.section_settings) else score.settings
+    beat = 60.0 / settings.bpm
+    default = 4.0 if settings.no_bar_check else settings.beat_numerator
+    syllable = queue[0] if queue else default_word
+    if syllable is None:
+        return []
+    reader = LyricReader(syllable.melody, queue, default_word)
+    singers: dict[SingingVoice, list[SingNote]] = {}
+    notes = singers.setdefault(syllable.voice, []) if syllable.voice is not None else []
+    bar_start = 0.0
+    for row in _align_parts(score.sections[i]):
+        cursor = bar_start
+        for index, ev in enumerate(row[part].events):
+            start = cursor
+            cursor += ev.duration_beats * beat
+            if start >= seg.duration - 1e-8:
+                break  # dc / fine 可能提前结束本段
+            slot = reader.read(ev, index)
+            if slot is None:
+                continue
+            dur = cursor - start
+            if slot.continuation:
+                # A tied silence is also a continuation. It never eats the next attack.
+                if notes:
+                    st, length, key, text, gain = notes[-1]
+                    if key is not None and abs(start - st - length) < 1e-7:
+                        notes[-1] = (st, length + dur, key, text, gain)
+                continue
+            word = slot.syllable
+            if word is None or word.voice is None:
+                notes = []
+                continue
+            notes = singers.setdefault(word.voice, [])
+            if word.lyric == "_":
+                continue
+            previous_end = notes[-1][0] + notes[-1][1] if notes else 0
+            if start > previous_end + 1e-7:
+                notes.append((previous_end, start - previous_end, None, "", 60))
+            if _is_hold_lyric(word.lyric):
+                if notes:
+                    st, length, key, text, gain = notes[-1]
+                    notes[-1] = (st, length + dur, key, text, gain)
+            else:
+                notes.append((start, dur, slot.midi, word.lyric, word.volume))
+        bar_start += max(_get_bar_duration(bar, default) for bar in row) * beat
 
-    if section_index >= len(sections):
-        return None
+    # 延音跨篇章时接续元音，避免重复辅音或丢失下一段的首音。
+    if queue and _is_hold_lyric(queue[0].lyric) and notes:
+        st, length, key, text, gain = notes[-1]
+        if key is not None and abs(st + length - seg.duration) < 1e-7:
+            if queue[0].voice == "teto":
+                from src.voice.teto_synth import vowel
+                text = vowel(japanese_pronunciation(text)[0])
+            queue[0] = queue[0]._replace(lyric=text, volume=gain)
+    return [VoiceTrack(part, voice, track, reader.melody) for voice, track in singers.items()]
 
-    result: list[tuple[float, float, Optional[int], str, int]] = []
-    global_beat = 0.0
-    queue = list(part_queue)
-    default_vol = 60
 
-    for sec_idx in range(section_index, len(sections)):
-        section = sections[sec_idx]
-        if part_idx >= len(section):
-            break
-        if sec_idx < len(section_settings):
-            s = section_settings[sec_idx]
+def _pronounce(track: VoiceTrack, duration: float, previous: str) -> tuple[VoiceTrack, str]:
+    """Change sound only, after slot assignment. Retain pitch changes and gain boundaries."""
+    result = []
+    legato = False
+    end = 0.0
+    for start, length, key, word, gain in track.notes:
+        if key is None or abs(start - end) > 1e-7:
+            previous = ""
+        sung, carry = japanese_pronunciation(word, previous)
+        if not result:
+            legato = carry
+        end = start + length
+        if carry and result and result[-1][2] == key and result[-1][4] == gain:
+            onset, _, _, first, _ = result[-1]
+            result[-1] = (onset, end - onset, key, first, gain)
         else:
-            s = score.settings
-        bpm = s.bpm
-        default_beats = 4.0 if s.no_bar_check else float(s.beat_numerator)
-        beats_per_second = bpm / 60.0
-
-        aligned = _align_parts(section)
-        bar_starts: list[float] = [global_beat]
-        for bar_row in aligned:
-            max_beats = max(_get_bar_duration(bar, default_beats) for bar in bar_row)
-            bar_starts.append(bar_starts[-1] + max_beats)
-        global_beat = bar_starts[-1]
-
-        part_bars = [row[part_idx] for row in aligned]
-        for bar_idx, bar in enumerate(part_bars):
-            bar_start = bar_starts[bar_idx] if bar_idx < len(bar_starts) else 0.0
-            cursor = 0.0
-            for ev in bar.events:
-                start_beat = bar_start + cursor
-                if isinstance(ev, RestEvent):
-                    st = start_beat / beats_per_second
-                    dur = ev.duration_beats / beats_per_second
-                    if max_duration_seconds is not None and st >= max_duration_seconds:
-                        cursor += ev.duration_beats
-                        continue
-                    if max_duration_seconds is not None and st + dur > max_duration_seconds:
-                        dur = max_duration_seconds - st
-                    result.append((st, dur, None, "", default_vol))
-                    cursor += ev.duration_beats
-                    continue
-                lyric = ""
-                vol = default_vol
-                if getattr(ev, "lyric", None):
-                    lyric = ev.lyric
-                elif queue:
-                    item = queue.pop(0)
-                    lyric = item[0] if isinstance(item, tuple) else item
-                    vol = item[1] if isinstance(item, tuple) and len(item) > 1 else default_vol
-                if isinstance(ev, NoteEvent):
-                    st = start_beat / beats_per_second
-                    dur = ev.duration_beats / beats_per_second
-                    if max_duration_seconds is not None and st >= max_duration_seconds:
-                        cursor += ev.duration_beats
-                        continue
-                    if max_duration_seconds is not None and st + dur > max_duration_seconds:
-                        dur = max_duration_seconds - st
-                    midi = ev.midi
-                    if _is_hold_lyric(lyric) and result:
-                        prev_st, prev_dur, prev_midi, prev_lyric, prev_vol = result[-1]
-                        result[-1] = (prev_st, prev_dur + dur, prev_midi, prev_lyric, prev_vol)
-                    else:
-                        result.append((st, dur, midi, lyric, vol))
-                    cursor += ev.duration_beats
-                elif isinstance(ev, ChordEvent):
-                    st = start_beat / beats_per_second
-                    dur = ev.duration_beats / beats_per_second
-                    if max_duration_seconds is not None and st >= max_duration_seconds:
-                        cursor += ev.duration_beats
-                        continue
-                    if max_duration_seconds is not None and st + dur > max_duration_seconds:
-                        dur = max_duration_seconds - st
-                    midi = ev.midis[melody_part] if melody_part < len(ev.midis) else ev.midis[0]
-                    if _is_hold_lyric(lyric) and result:
-                        prev_st, prev_dur, prev_midi, prev_lyric, prev_vol = result[-1]
-                        result[-1] = (prev_st, prev_dur + dur, prev_midi, prev_lyric, prev_vol)
-                    else:
-                        result.append((st, dur, midi, lyric, vol))
-                    cursor += ev.duration_beats
-
-    return result if result else None
+            # Different notes keep the written pitch curve. Only the vowel starts here.
+            result.append((start, length, key, sung, gain))
+        previous = word if key is not None else ""
+    tail = previous if abs(end - duration) < 1e-7 else ""
+    return track._replace(notes=result, legato=legato), tail
 
 
-def _build_sing_notes(
-    score: ParsedScore,
-    section_index: int,
-    max_duration_seconds: Optional[float] = None,
-    voice_id_override: Optional[int] = None,
-) -> Optional[tuple[int, list[tuple[float, float, Optional[int], str]]]]:
-    """
-    从篇章构建歌唱用音符列表（不合并连音，保证音节与音符一一对应）。
-    歌词可能跨多篇章，会从 section_index 起遍历后续所有篇章直到歌词耗尽。
-    休止符 0 会插入为 (st, dur, None, "")。返回 (voice_id, [(start_time, duration, midi, lyric), ...]) 或 None
-    多声部人声时仅返回第一个，实际合成由 _synthesize_section 处理全部。
-    """
-    sections = score.sections or []
-    section_lyrics = score.section_lyrics or []
-    section_settings = score.section_settings or []
-
-    if section_index >= len(sections):
-        return None
-    sec_lyrics = section_lyrics[section_index] if section_index < len(section_lyrics) else []
-
-    # 取第一个带 voice_id 或 syllables 的 lyrics 条目（有 override 时可用无 voice_id 的）
-    entry = None
-    for part_idx, syllables, voice_id, melody_part, _ in sec_lyrics:
-        effective_id = voice_id_override if voice_id_override is not None else voice_id
-        if effective_id is not None and syllables:
-            entry = (part_idx, effective_id, melody_part)
-            break
-    if not entry:
-        return None
-    part_idx, voice_id, melody_part = entry
-
-    # 该声部的音节队列（同一声部多个 \\lyrics 会合并，带分段音量）
-    part_queue: list[tuple[str, int]] = []
-    for pidx, s, _, _, vol in sec_lyrics:
-        if pidx == part_idx:
-            part_queue.extend((sy, vol) for sy in s)
-
-    result = _build_sing_notes_for_entry(
-        score, section_index, part_idx, voice_id, melody_part, part_queue, max_duration_seconds
-    )
-    if result:
-        # 对外接口仍返回 4 元组（无 volume），兼容调用方
-        stripped = [(st, dur, midi, lyric) for st, dur, midi, lyric, _ in result]
-        return (voice_id, stripped)
-    return None
-
-
-def _is_hold_lyric(lyric: str) -> bool:
-    """是否为延长/休止音节（"-"、"ー" 等），应合并到前一个音"""
-    if not lyric:
-        return True
-    s = lyric.strip()
-    return s in ("-", "ー", "−", "―")
+def iter_voice_tracks(
+    score: ParsedScore, segments: list[ScheduledSegment], override: SingingVoice | None = None,
+) -> Iterator[list[VoiceTrack]]:
+    """旁白只插入音频，不消耗或截断歌词。新歌词替换该声部余词，反复时重新分配。"""
+    pending: dict[tuple[int, int], deque[_Syllable]] = {}
+    tails = {}
+    previous = -1
+    for seg in segments:
+        i = seg.section_index
+        if i <= previous:
+            pending.clear()
+        if i <= previous or seg.tts_before:
+            tails.clear()
+        previous = i
+        tracks = []
+        if seg.duration and i < len(score.sections):
+            defaults = load_lyrics(score, i, pending, override)
+            for key, queue in list(pending.items()):
+                part, _melody = key
+                if part < len(score.sections[i]):
+                    tracks.extend(_part_tracks(score, seg, part, queue, defaults.get(key)))
+                if not queue:
+                    del pending[key]
+        next_tails = {}
+        for index, track in enumerate(tracks):
+            key = track.part, track.melody, track.voice
+            tracks[index], next_tails[key] = _pronounce(track, seg.duration, tails.get(key, ""))
+        tails = next_tails
+        yield tracks
 
 
 def _normalize_lyric_for_voicevox(lyric: str) -> str:
     """将歌词规范化为 voicevox 歌唱 API 接受的「零或一个 mora 假名」格式。
     voicevox_core Note 要求 lyric 为 katakana mora，平假名「を」等会报错，需转换。"""
-    s = (lyric or "").strip()
+    s = japanese_pronunciation((lyric or "").strip())[0]
     if not s:
         return ""
     # 平假名 -> 片假名（U+3041-3096 偏移 0x60）
@@ -239,12 +235,28 @@ def _normalize_lyric_for_voicevox(lyric: str) -> str:
 def _apply_gain_envelope(
     audio: np.ndarray, sample_rate: int,
     notes: list[tuple[float, float, Optional[int], str, int]],
+    *, include_tails: bool = False, offset_samples: int = 0,
 ) -> np.ndarray:
     """根据每音符的 volume 对音频施加增益包络。notes 为 (st, dur, midi, lyric, volume)。"""
     if len(notes) == 0:
         return audio
     out = audio.copy()
     n = len(out)
+    if include_tails:
+        # Synthesizer V 的辅音和尾音可延伸到休止区间，按最近的演唱音符调节，
+        # 避免静音声部仍有气声或辅音漏出。
+        sung = [(st, st + dur, vol) for st, dur, midi, _, vol in notes if midi is not None]
+        begin = 0
+        for i, (_, end, vol) in enumerate(sung):
+            stop = n
+            if i + 1 < len(sung):
+                boundary = (end + sung[i + 1][0]) / 2
+                stop = max(0, min(n, round(boundary * sample_rate) - offset_samples))
+            out[begin:stop] *= vol / 100.0
+            begin = stop
+            if begin == n:
+                break
+        return out
     for st, dur, _, _, vol in notes:
         gain = vol / 100.0
         start_samp = int(st * sample_rate)
@@ -278,13 +290,16 @@ def _notes_to_voicevox_format(
 
 
 def _synthesize_one_voice(
-    notes: list[tuple[float, float, Optional[int], str]],
-    voice_id: int,
+    notes: list[SingNote],
+    voice_id: SingingVoice,
     sample_rate: int,
     base_url: str,
 ) -> Optional[np.ndarray]:
-    """合成单个人声轨，返回 float32 数组或 None"""
-    vv_notes = _notes_to_voicevox_format(notes)
+    """合成单个人声轨，返回 float32 数组或 None。"""
+    if voice_id == "teto":
+        from src.voice.teto_synth import synthesize
+        return synthesize(notes, sample_rate)
+    vv_notes = _notes_to_voicevox_format([(st, dur, midi, lyric) for st, dur, midi, lyric, _ in notes])
     if not vv_notes:
         return None
     sing_id = resolve_singing_style_id(voice_id, base_url)
@@ -306,90 +321,134 @@ def _synthesize_one_voice(
         new_len = int(len(data) * ratio)
         indices = np.linspace(0, len(data) - 1, new_len)
         data = np.interp(indices, np.arange(len(data)), data).astype(np.float32)
-    return data
+    return _apply_gain_envelope(data, sample_rate, notes)
 
 
-def _synthesize_section(
-    score: ParsedScore,
-    section_index: int,
-    sample_rate: int,
-    max_duration_seconds: Optional[float],
-    voice_id_override: Optional[int],
-    base_url: str = VOICEVOX_BASE,
-    cache_key: Optional[str] = None,
-    on_progress: Optional[object] = None,
+def render_vocals(
+    tracks: list[VoiceTrack], sample_rate: int, base_url: str = VOICEVOX_BASE,
+    cache_key: str = "", on_progress=None,
+    should_stop: Callable[[], bool] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> Optional[tuple[np.ndarray, float]]:
-    """内部：合成单篇章歌声。支持多个人声轨，混合输出。"""
-    if cache_key:
-        cached = get_cached_audio(cache_key)
-        if cached is not None:
-            return cached
-
-    section_lyrics = score.section_lyrics or []
-    if section_index >= len(section_lyrics):
+    """清唱、播放和导出共用的分轨合成与混音。"""
+    tracks = [tr for tr in tracks if any(note[2] is not None for note in tr.notes)]
+    if not tracks:
         return None
-    sec_lyrics = section_lyrics[section_index]
+    version = voice_cache_version(track.voice for track in tracks)
+    key = cache_key_vocals(tracks, sample_rate, version, base_url, cache_key)
+    cached = get_cached_audio(key)
+    if cached is not None:
+        return cached
 
-    # 收集所有带 voice_id 的条目。同 part 多段 lyrics 合并为 (syllable, volume) 队列，支持分段音量
-    entries: list[tuple[int, int, int, list[tuple[str, int]], int]] = []  # (part_idx, voice_id, melody_part, part_queue, n_lyrics_this_part)
-    seen_parts: set[int] = set()
-    for part_idx, syllables, voice_id, melody_part, volume in sec_lyrics:
-        effective_id = voice_id_override if voice_id_override is not None else voice_id
-        if effective_id is not None and syllables and part_idx not in seen_parts:
-            seen_parts.add(part_idx)
-            part_queue: list[tuple[str, int]] = []
-            n_lyrics = 0
-            for pidx, s, _, _, vol in sec_lyrics:
-                if pidx == part_idx:
-                    part_queue.extend((sy, vol) for sy in s)
-                    n_lyrics += 1
-            entries.append((part_idx, effective_id, melody_part, part_queue, n_lyrics))
-
-    if not entries:
-        return None
-
-    mixed: Optional[np.ndarray] = None
-    max_len = 0
-    n_entries = len(entries)
-    n_lyrics_total = sum(e[4] for e in entries)  # 总 lyrics 段数，用于进度显示
-    lyrics_done = 0
-
-    for idx, (part_idx, voice_id, melody_part, part_queue, n_lyrics_part) in enumerate(entries):
-        notes = _build_sing_notes_for_entry(
-            score, section_index, part_idx, voice_id, melody_part, part_queue, max_duration_seconds
+    sv_tracks = [tr for tr in tracks if tr.voice in SYNTHV_VOICES]
+    if sv_tracks:
+        from src.voice import synthv
+        if should_stop and should_stop():
+            raise InterruptedError
+        stems = synthv.synthesize_tracks(
+            sv_tracks, sample_rate, should_stop=should_stop, on_progress=on_status,
         )
-        if not notes:
-            continue
-        notes_for_api = [(st, dur, midi, lyric) for st, dur, midi, lyric, _ in notes]
-        audio = _synthesize_one_voice(notes_for_api, voice_id, sample_rate, base_url)
-        if on_progress:
-            try:
-                lyrics_done += n_lyrics_part
-                on_progress(lyrics_done, n_lyrics_total)
-            except Exception:
-                pass
-        if audio is not None:
-            audio = _apply_gain_envelope(audio, sample_rate, notes)
-            if mixed is None:
-                mixed = np.zeros_like(audio)
-            target_len = max(len(mixed), len(audio))
-            if len(mixed) < target_len:
-                mixed = np.pad(mixed, (0, target_len - len(mixed)), mode="constant")
-            if len(audio) < target_len:
-                audio = np.pad(audio, (0, target_len - len(audio)), mode="constant")
-            mixed[:target_len] += audio[:target_len]
-            max_len = max(max_len, target_len)
+        if should_stop and should_stop():
+            raise InterruptedError
+        if len(stems) != len(sv_tracks):
+            raise synthv.SynthVError("Synthesizer V 返回的音轨数量与请求不一致。")
+        streams = iter(stems)
 
-    if mixed is None or max_len == 0:
+    mixed = np.zeros(0, dtype=np.float32)
+    for index, track in enumerate(tracks, 1):
+        voice_id, notes = track.voice, track.notes
+        if voice_id in SYNTHV_VOICES:
+            audio = _apply_gain_envelope(next(streams), sample_rate, notes, include_tails=True)
+        else:
+            audio = _synthesize_one_voice(notes, voice_id, sample_rate, base_url)
+        if audio is not None:
+            if len(mixed) < len(audio):
+                mixed = np.pad(mixed, (0, len(audio) - len(mixed)))
+            mixed[:len(audio)] += audio
+        if on_progress:
+            on_progress(index, len(tracks))
+
+    if not len(mixed):
         return None
-    out = mixed[:max_len]
-    max_val = np.abs(out).max()
-    if max_val > 1.0:
-        out = out / max_val * 0.95
-    duration = max_len / sample_rate
-    if cache_key:
-        save_audio_to_cache(cache_key, out, duration)
-    return (out, duration)
+    peak = np.abs(mixed).max()
+    if peak > 1:
+        mixed *= 0.95 / peak
+    duration = len(mixed) / sample_rate
+    save_audio_to_cache(key, mixed, duration)
+    return mixed, duration
+
+
+class VocalPlan:
+    """共用的逐段声部和纯音乐时间轴。旁白的实际长度只影响桌面联动的起唱时间。"""
+
+    def __init__(
+        self, score: ParsedScore, segments: list[ScheduledSegment], sample_rate: int,
+        override: SingingVoice | None = None,
+    ):
+        self.groups = list(iter_voice_tracks(score, segments, override))
+        self.sample_rate = sample_rate
+        self.offsets = [0]
+        for seg in segments:
+            self.offsets.append(self.offsets[-1] + round(seg.duration * sample_rate))
+
+    def synthv_tracks(self, narration_offsets: list[int] | None = None) -> list[VoiceTrack]:
+        """按歌手、声部合并；偏移量为截至每段起点的旁白总采样数。"""
+        merged: dict[tuple[int, SingingVoice, int], VoiceTrack] = {}
+        rate = self.sample_rate
+        for i, tracks in enumerate(self.groups):
+            offset = self.offsets[i] + (narration_offsets[i] if narration_offsets else 0)
+            for tr in tracks:
+                if tr.voice not in SYNTHV_VOICES:
+                    continue
+                key = tr.part, tr.voice, tr.melody
+                dest = merged.setdefault(key, tr._replace(notes=[], legato=False))
+                # 段界与播放器按同一采样点取整，避免变速后相邻音在插件中重叠。
+                for index, (st, dur, midi, lyric, vol) in enumerate(tr.notes):
+                    begin = offset + round(st * rate)
+                    end = offset + round((st + dur) * rate)
+                    if end <= begin:
+                        continue
+                    if not index and tr.legato and dest.notes:
+                        t, length, pitch, first, gain = dest.notes[-1]
+                        if midi == pitch and vol == gain and round((t + length) * rate) == begin:
+                            dest.notes[-1] = (t, (end - round(t * rate)) / rate, pitch, first, gain)
+                            continue
+                    dest.notes.append((begin / rate, (end - begin) / rate, midi, lyric, vol))
+        return [tr for tr in merged.values() if any(note[2] is not None for note in tr.notes)]
+
+    def sections(self, synthv_audio: np.ndarray | None = None) -> list[VocalSection]:
+        """联动时只剔除 SV 旋律的乐器，不向本地混音加入 SV 歌声。"""
+        return [
+            VocalSection(
+                {tr.part for tr in tracks},
+                [tr for tr in tracks if tr.voice not in SYNTHV_VOICES and tr.notes],
+                synthv_audio[self.offsets[i]:self.offsets[i + 1]] if synthv_audio is not None else None,
+            )
+            for i, tracks in enumerate(self.groups)
+        ]
+
+
+def collect_synthv_tracks(
+    parsed: ParsedScore, segments: list[ScheduledSegment], sample_rate: int = 44100,
+) -> list[VoiceTrack]:
+    """供 .svp 导出使用。音符时间相对乐曲起点，不含旁白，无需加载插件或声库。"""
+    return VocalPlan(parsed, segments, sample_rate).synthv_tracks()
+
+
+def prepare_vocal_sections(
+    score: ParsedScore, segments: list[ScheduledSegment], sample_rate: int,
+    override: SingingVoice | None = None, should_stop: Callable[[], bool] | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> list[VocalSection]:
+    """全曲只请求一次 Synthesizer V。按音乐采样点拼接、拆分，旁白由播放器另行插入。"""
+    if should_stop and should_stop():
+        raise InterruptedError
+    plan = VocalPlan(score, segments, sample_rate, override)
+    sv_tracks = plan.synthv_tracks()
+    result = render_vocals(
+        sv_tracks, sample_rate, should_stop=should_stop, on_status=on_status,
+    ) if sv_tracks else None
+    return plan.sections(result[0] if result else None)
 
 
 def synthesize_lyrics(
@@ -397,89 +456,79 @@ def synthesize_lyrics(
     section_index: int,
     sample_rate: int = 44100,
     max_duration_seconds: Optional[float] = None,
-    voice_id_override: Optional[int] = None,
+    voice_id_override: Optional[SingingVoice] = None,
     base_url: str = VOICEVOX_BASE,
     cache_key: Optional[str] = None,
-    on_progress: Optional[object] = None,
+    on_progress=None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Optional[tuple[np.ndarray, float]]:
-    """
-    合成指定篇章的歌词歌声。
-    返回 (audio_float32, duration_seconds) 或 None（无 voice_id 或合成失败）
-    cache_key 有值时优先从缓存加载，生成后写入缓存。
-    on_progress: (current, total) 每完成一个声部调用一次。
-    """
-    return _synthesize_section(
-        score, section_index, sample_rate, max_duration_seconds, voice_id_override,
-        base_url, cache_key, on_progress
-    )
+    """合成指定篇章，包括从之前篇章延续的歌词。"""
+    segments = schedule_segments(score)
+    for seg, tracks in zip(segments, iter_voice_tracks(score, segments, voice_id_override)):
+        if seg.section_index == section_index:
+            try:
+                result = render_vocals(tracks, sample_rate, base_url, cache_key or "", on_progress, should_stop)
+            except InterruptedError:
+                return None
+            if result is None:
+                return None
+            duration = seg.duration if max_duration_seconds is None else min(seg.duration, max_duration_seconds)
+            size = max(0, round(duration * sample_rate))
+            audio = result[0][:size]
+            if len(audio) < size:
+                audio = np.pad(audio, (0, size - len(audio)))
+            return audio, len(audio) / sample_rate
+    return None
 
 
 def synthesize_acappella(
     score_text: str,
     sample_rate: int = 44100,
-    voice_id_override: Optional[int] = None,
+    voice_id_override: Optional[SingingVoice] = None,
     base_url: str = VOICEVOX_BASE,
+    should_stop: Callable[[], bool] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> Optional[tuple[np.ndarray, float]]:
-    """
-    全曲清唱合成：仅 TTS + 歌声，不含 WAV 伴奏。
-    voice_id_override: 若指定，将覆盖简谱中 \\lyrics 的 voice_id（用于在对话框中临时选用音色）
-    返回 (audio_float32, duration_seconds) 或 None
-    """
+    """全曲清唱合成。可在试听时临时覆盖所有歌词的歌手。"""
     from src.core.validator import parse
-    from src.core.scheduler import schedule_segments
+    from src.voice.tts_helper import generate_tts_audio
 
     try:
         parsed = parse(score_text)
     except Exception as e:
         raise ValueError(f"简谱解析失败: {e}") from e
     segments = schedule_segments(parsed)
-    if not segments:
-        return None
-
     try:
-        from src.voice.tts_helper import generate_tts_audio
-    except ImportError:
-        def generate_tts_audio(*args, **kwargs):
-            return None
-
+        sections = prepare_vocal_sections(
+            parsed, segments, sample_rate, voice_id_override, should_stop, on_status,
+        )
+    except InterruptedError:
+        return None
     audio_parts: list[np.ndarray] = []
-    for seg in segments:
+    has_voice = False
+    for seg, section in zip(segments, sections):
+        if should_stop and should_stop():
+            return None
         for tts in seg.tts_before:
-            tts_result = generate_tts_audio(tts.text, tts.lang, sample_rate, voice_id=getattr(tts, "voice_id", None))
-            if tts_result:
-                audio_parts.append(tts_result[0])
-        if seg.notes:
-            seg_dur = max(n.start_time + n.duration for n in seg.notes)
-            can_sing = has_lyrics_voice(parsed, seg.section_index) or (
-                voice_id_override is not None and has_lyrics_syllables(parsed, seg.section_index)
-            )
-            if can_sing:
-                # 不截断，生成完整歌词内容；voice_id_override 纳入缓存键
-                lyrics_ck = cache_key_lyrics_from_parsed(
-                    parsed, seg.section_index, sample_rate, voice_id_override
-                )
-                sing_result = _synthesize_section(
-                    parsed, seg.section_index, sample_rate,
-                    max_duration_seconds=None,
-                    voice_id_override=voice_id_override,
-                    base_url=base_url,
-                    cache_key=lyrics_ck,
-                )
-                if sing_result:
-                    seg_audio, _ = sing_result
-                    target_len = max(len(seg_audio), int(seg_dur * sample_rate) + 1)
-                    if len(seg_audio) < target_len:
-                        seg_audio = np.pad(seg_audio, (0, target_len - len(seg_audio)), mode="constant")
-                    elif len(seg_audio) > target_len:
-                        seg_audio = seg_audio[:target_len]
-                    audio_parts.append(seg_audio)
+            result = generate_tts_audio(tts.text, tts.lang, sample_rate, voice_id=tts.voice_id)
+            if result:
+                audio_parts.append(result[0])
+                has_voice = True
+        if seg.duration:
+            vocals = render_vocals(section.tracks, sample_rate, base_url)
+            part = np.zeros(round(seg.duration * sample_rate), dtype=np.float32)
+            if vocals:
+                part[:len(vocals[0])] = vocals[0][:len(part)]
+                has_voice = True
+            if section.synthv_audio is not None:
+                part[:len(section.synthv_audio)] += section.synthv_audio
+                has_voice = True
+            audio_parts.append(part)
 
-    if not audio_parts:
+    if not has_voice:
         return None
-    audio = np.concatenate([a for a in audio_parts if len(a) > 0])
-    if len(audio) == 0:
-        return None
-    max_val = np.abs(audio).max()
-    if max_val > 1.0:
-        audio = audio / max_val * 0.95
-    return (audio, len(audio) / sample_rate)
+    audio = np.concatenate(audio_parts)
+    peak = np.abs(audio).max()
+    if peak > 1.0:
+        audio *= 0.95 / peak
+    return audio, len(audio) / sample_rate

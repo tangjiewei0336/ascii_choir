@@ -1,5 +1,6 @@
 numpy>=1.20.0
 Pillow>=9.0.0
+reportlab>=4.2,<5
 # VOICEVOX 本地合成
 voicevox_core @ https://github.com/VOICEVOX/voicevox_core/releases/download/0.16.4/voicevox_core-0.16.4-cp310-abi3-win_amd64.whl ; sys_platform == 'win32' and platform_machine == 'AMD64'
 voicevox_core @ https://github.com/VOICEVOX/voicevox_core/releases/download/0.16.4/voicevox_core-0.16.4-cp310-abi3-win32.whl ; sys_platform == 'win32' and platform_machine == 'x86'

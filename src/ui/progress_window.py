@@ -5,6 +5,9 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Optional
 
+from src.utils.i18n import _
+from src.ui.studio_theme import display_scale
+
 
 class ProgressWindow:
     """进度窗口：支持中央显示、最小化到主窗口状态栏、线程安全更新"""
@@ -14,6 +17,7 @@ class ProgressWindow:
         parent: tk.Tk,
         title: str = "生成进度",
         status_frame: Optional[ttk.Frame] = None,
+        on_stop: Optional[Callable[[], None]] = None,
     ):
         self.parent = parent
         self.title_text = title
@@ -25,6 +29,8 @@ class ProgressWindow:
         self._progress_bar: Optional[ttk.Progressbar] = None
         self._status_label: Optional[ttk.Label] = None
         self._btn_frame: Optional[ttk.Frame] = None
+        self._on_stop = on_stop
+        self._stop_btn: Optional[ttk.Button] = None
         self._embedded_frame: Optional[ttk.Frame] = None
         self._on_close: Optional[Callable[[], None]] = None
         self._on_restore: Optional[Callable[[], None]] = None
@@ -45,7 +51,7 @@ class ProgressWindow:
         main = ttk.Frame(self.win, padding=15)
         main.pack(fill=tk.BOTH, expand=True)
 
-        self._status_label = ttk.Label(main, textvariable=self._status_var)
+        self._status_label = ttk.Label(main, textvariable=self._status_var, wraplength=round(420 * display_scale(self.parent)))
         self._status_label.pack(anchor=tk.W)
         self._progress_bar = ttk.Progressbar(main, variable=self._progress_var, maximum=100)
         self._progress_bar.pack(fill=tk.X, pady=(8, 10))
@@ -53,6 +59,9 @@ class ProgressWindow:
         self._btn_frame = ttk.Frame(main)
         self._btn_frame.pack(fill=tk.X)
         ttk.Button(self._btn_frame, text="最小化到状态栏", command=self._minimize).pack(side=tk.LEFT, padx=(0, 5))
+        if self._on_stop:
+            self._stop_btn = ttk.Button(self._btn_frame, text=_("停止"), command=self._on_stop)
+            self._stop_btn.pack(side=tk.RIGHT)
 
         self._minimized = False
         self._place_center()
@@ -62,13 +71,18 @@ class ProgressWindow:
         if not self.win:
             return
         self.win.update_idletasks()
-        w, h = 320, 120
+        # Leave room for the singer name, current stage and elapsed time as
+        # the text grows. Keep the stop button visible at higher DPI.
+        scale = display_scale(self.parent)
+        w = max(round(460 * scale), self.win.winfo_reqwidth())
+        h = max(round(120 * scale), self.win.winfo_reqheight() + self._status_label.winfo_reqheight())
         px = self.parent.winfo_rootx()
         py = self.parent.winfo_rooty()
         pw = self.parent.winfo_width()
         ph = self.parent.winfo_height()
         x = px + max(0, (pw - w) // 2)
         y = py + max(0, (ph - h) // 2)
+        self.win.minsize(w, h)
         self.win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
 
     def _minimize(self) -> None:
@@ -118,8 +132,14 @@ class ProgressWindow:
 
     def update(self, status: str, percent: float) -> None:
         """更新进度（需在主线程调用，如通过 root.after）"""
+        if self._status_var is None:
+            return
         self._status_var.set(status)
         self._progress_var.set(min(100, max(0, percent)))
+
+    def disable_stop(self) -> None:
+        if self._stop_btn:
+            self._stop_btn.config(state=tk.DISABLED)
 
     def close(self) -> None:
         """关闭窗口"""
@@ -130,7 +150,11 @@ class ProgressWindow:
             except Exception:
                 pass
             self.win = None
+            self._stop_btn = None
         self._minimized = False
+        # Worker callbacks may outlive the dialog. Tcl variables must be
+        # finalized here rather than during a later background GC pass.
+        self._progress_var = self._status_var = None
         if self._on_close:
             self._on_close()
 

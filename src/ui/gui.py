@@ -11,6 +11,9 @@ from tkinter import ttk, scrolledtext, messagebox, filedialog, simpledialog
 from pathlib import Path
 import os
 import threading
+import time
+from contextlib import contextmanager
+from queue import Empty, SimpleQueue
 
 from src.utils.chord_utils import (
     chord_sort,
@@ -21,23 +24,34 @@ from src.utils.chord_utils import (
     get_chords_to_operate,
     get_tonality_offset,
 )
-from src.core.parser import parse
+from src.core.parser import ParseError, parse
 from src.audio.player import Player
+from src.audio.audition import MeasureAudition
 from src.core.preprocessor import expand_imports
-from src.utils.renderer import render_to_image, render_to_pil
+from src.utils.renderer import render_to_image
+from src.ui.score_preview import DrumLegend, PreviewDocument, ScorePreview, TrackMenu
+from src.ui.measure_editor import MeasureEditor
+from src.ui.lyric_editor import LyricEditor
+from src.ui.print_dialog import PrintDialog
+from src.utils.bar_editor import BarBook
+from src.utils.track_visibility import hidden_tracks, visibility_edits, visibility_mapping
 from src.core.validator import validate, VOICEVOX_UNREACHABLE_MSG
 from src.utils.breakpoints import load_breakpoints, save_breakpoints, rename_breakpoints
 from src.utils.accompaniment import rename_accompaniment
 from src.voice.voicevox_client import VOICEVOX_BASE
+from src.ui import studio_theme as studio
 from src.ui.progress_window import ProgressWindow
 from src.ui.autocomplete import (
+    SV_GUMI_LYRICS,
+    SV_TETO_LYRICS,
+    TETO_LYRICS,
     get_backslash_suggestions,
     get_bracket_suggestions,
     get_chord_completion_context,
     get_chord_suggestions,
     ChordAutocompletePopup,
 )
-from src.utils.bar_utils import get_bar_ranges_at_cursor, get_position_for_progress, build_playback_timeline, extract_single_bar_for_preview
+from src.utils.bar_utils import get_bar_ranges_at_cursor, playing_bar, build_playback_timeline, extract_single_bar_for_preview
 from src.utils.frozen_path import get_app_root
 from src.utils.i18n import _, get_language, set_language, SUPPORTED_LANGUAGES, LANGUAGE_LABELS
 
@@ -63,7 +77,8 @@ def show_error_detail(parent: tk.Tk, title: str, message: str, traceback_str: st
     dlg = tk.Toplevel(parent)
     dlg.title(title)
     dlg.transient(parent)
-    dlg.geometry("520x360")
+    scale = studio.display_scale(parent)
+    dlg.geometry(f"{round(520 * scale)}x{round(360 * scale)}")
     ttk.Label(dlg, text=message.split("\n")[0][:80] + ("..." if len(message.split("\n")[0]) > 80 else ""), wraplength=480).pack(anchor=tk.W, padx=10, pady=(10, 5))
     txt = scrolledtext.ScrolledText(dlg, wrap=tk.WORD, font=("Consolas", 10), height=14, width=60)
     txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
@@ -126,33 +141,6 @@ def _mono_font(size: int = 12) -> tuple:
         except tk.TclError:
             pass
     return ("Courier New", size)
-
-
-def _is_dark_mode() -> bool:
-    """检测系统是否处于夜间/深色模式（支持 Windows 和 macOS）"""
-    try:
-        if sys.platform == "darwin":
-            result = subprocess.run(
-                ["defaults", "read", "-g", "AppleInterfaceStyle"],
-                capture_output=True,
-                text=True,
-                timeout=1,
-            )
-            return result.returncode == 0 and "Dark" in result.stdout
-        if sys.platform == "win32":
-            try:
-                import winreg
-                key = winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                )
-                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                return val == 0
-            except (FileNotFoundError, OSError):
-                return False
-    except Exception:
-        pass
-    return False
 
 
 DEFAULT_NEW_FILE = r"""\tonality{0}
@@ -251,7 +239,10 @@ HELP_ENTRIES: list[tuple[str, str, str]] = [
     ("\\bpm", "\\bpm{120}", "设置速度，单位 BPM（每分钟拍数）。120 表示每分钟 120 个四分音符。"),
     ("\\no_bar_check", "\\no_bar_check", "禁用小节时值检查。适合自由记谱，此时 beat 无效。"),
     ("\\tts", "\\tts{你好}{zh}{0}", "篇章间 TTS 语音。参数：文本、语言(zh/ja/en)、VOICEVOX 音色 ID。"),
-    ("\\lyrics", "\\lyrics{啊/啊}{0}{0}{1 2 3 4}", "歌词：字/字 对应音符、声部、音色 ID、旋律。支持歌声合成。"),
+    ("\\lyrics", "\\lyrics{あ/あ}{0}{0}{0}{60}", "音节后依次填写声部、歌手、和弦音序和音量。声部和音序从 0 开始。不同音序同时唱，同一音序接着唱。点「配词对齐」可分别设置各行。"),
+    ("重音 Teto", TETO_LYRICS, "在「音色 → 重音 Teto」安装日语声库，然后将歌词写在旋律上方，中间不留空行。用 / 分隔音节，每个音节对应一个音符。"),
+    ("Synthesizer V · Teto", SV_TETO_LYRICS, "sv:teto 使用 Synthesizer V 的重音 Teto 声库，需单独安装。要用免费 UTAU 声库，请填 teto。"),
+    ("Synthesizer V · GUMI", SV_GUMI_LYRICS, "sv:gumi 使用 Synthesizer V 的 GUMI 声库，需单独安装。用 / 分隔音节，每个音节对应一个音符。"),
     ("1(啊) 行内歌词", "1(啊) 2(呀) 3(哈)", "音符后括号内为行内歌词，一个字对应一个音。用于简谱下方歌词。"),
     ("\\import", "\\import{其他.choir}", "导入其他 .choir 或 .txt 文件内容。路径相对于当前文件所在目录。"),
 ]
@@ -266,10 +257,7 @@ HELP_EXAMPLES = {
 }
 
 
-# 嵌套括号荧光色（浅色模式）
-BRACKET_COLORS_LIGHT = ["#e8f4e8", "#e8e8f4", "#f4f4e8", "#f4e8f4", "#e8f4f4", "#f4e8e8"]
-# 嵌套括号荧光色（深色模式）
-BRACKET_COLORS_DARK = ["#1e3d2e", "#1e2e3d", "#3d3d1e", "#3d1e3d", "#1e3d3d", "#3d2e1e"]
+BRACKET_COLORS_DARK = ["#213950", "#2c2d50", "#423642", "#123b40", "#3c2941", "#233e3d"]
 
 # 应用根目录，用于预设工作区（打包后使用 sys._MEIPASS）
 APP_ROOT = get_app_root()
@@ -361,15 +349,21 @@ def _ensure_example_workspace() -> Path:
 
 class App:
     def __init__(self):
+        studio.enable_dpi_awareness()
         self.root = tk.Tk()
         self.root.title(_("简谱演奏 - ASCII Choir"))
-        self.root.geometry("1280x720")
-        self.root.minsize(700, 500)
-        
-        self._dark_mode = _is_dark_mode()
+        self.theme = studio.StudioTheme(self.root)
+        self.root.iconphoto(True, *(self.theme.image("logo", n, studio.MINT) for n in (16, 24, 32, 48, 64)))
+        self.theme.size_window()
         self.player = Player()
         self.play_thread: threading.Thread | None = None
         self.is_playing = False
+        self._stopping = False
+        self._exporting = False
+        self._quitting = False
+        self._pending_preview: str | MeasureAudition | None = None
+        self._listening = None
+        self._progress_win: ProgressWindow | None = None
         self.current_file_path: Path | None = None
         self.workspace_root: Path | None = None
         
@@ -379,17 +373,41 @@ class App:
     
     def _build_menu(self):
         """构建菜单栏：文件、编辑"""
-        menubar = tk.Menu(self.root)
-        self.root.config(menu=menubar)
-        
-        file_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label=_("文件"), menu=file_menu)
+        if sys.platform == "darwin":
+            menubar = tk.Menu(self.root)
+            self.root.config(menu=menubar)
+        else:
+            menubar = tk.Frame(self.root, bg=studio.NAV, padx=self.theme.px(5))
+            menubar.pack(fill=tk.X)
+            tk.Frame(self.root, bg=studio.EDGE, height=1).pack(fill=tk.X)
+            if sys.platform == "win32":
+                self._build_live_mix(menubar)
+
+        def submenu(name):
+            if isinstance(menubar, tk.Menu):
+                menu = tk.Menu(menubar, tearoff=0)
+                menubar.add_cascade(label=name, menu=menu)
+            else:
+                button = tk.Menubutton(
+                    menubar, text=name, font=self.theme.small, bg=studio.NAV, fg=studio.MUTED,
+                    activebackground=studio.HOVER, activeforeground=studio.TEXT, bd=0,
+                    relief=tk.FLAT, padx=self.theme.px(10), pady=self.theme.px(5),
+                )
+                menu = tk.Menu(button, tearoff=0)
+                button.configure(menu=menu)
+                button.pack(side=tk.LEFT)
+            return menu
+
+        file_menu = submenu(_("文件"))
         file_menu.add_command(label=_("新建"), command=self._on_new, accelerator="Ctrl+N")
         file_menu.add_command(label=_("打开..."), command=self._on_open, accelerator="Ctrl+O")
         file_menu.add_command(label=_("保存"), command=self._on_save, accelerator="Ctrl+S")
         file_menu.add_command(label=_("另存为..."), command=self._on_save_as)
+        file_menu.add_command(label=_("导出打印谱 (A4 PDF / JPG)…"), command=self._on_export_a4)
         file_menu.add_command(label=_("导出带歌词简谱 (JPG)..."), command=self._on_export_lyrics_jpg)
         file_menu.add_command(label=_("导出为 MP3..."), command=self._on_export_mp3)
+        self._audio_export_menu = file_menu
+        self._audio_export_index = file_menu.index(tk.END)
         file_menu.add_command(label=_("导出为 MIDI..."), command=self._on_export_midi)
         file_menu.add_command(label=_("导入 MIDI..."), command=self._on_import_midi)
         file_menu.add_separator()
@@ -397,8 +415,7 @@ class App:
         file_menu.add_separator()
         file_menu.add_command(label=_("退出"), command=self._on_quit)
         
-        edit_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label=_("编辑"), menu=edit_menu)
+        edit_menu = submenu(_("编辑"))
         undo_accel = "⌘Z" if sys.platform == "darwin" else "Ctrl+Z"
         redo_accel = "⌘⇧Z" if sys.platform == "darwin" else "Ctrl+Shift+Z"
         edit_menu.add_command(label=_("撤销"), command=self._on_undo, accelerator=undo_accel)
@@ -417,21 +434,20 @@ class App:
         edit_menu.add_command(label=_("格式化"), command=self._on_format, accelerator=fmt_accel)
         edit_menu.add_command(label=_("复制全部到剪贴板"), command=self._on_copy_all, accelerator="Ctrl+Shift+C")
 
-        voice_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label=_("音色"), menu=voice_menu)
+        voice_menu = submenu(_("音色"))
         voice_menu.add_command(label=_("VOICEVOX 音色选择..."), command=self._on_voicevox_voices)
         voice_menu.add_command(label=_("VOICEVOX 音声模型管理..."), command=self._on_voicevox_models)
+        voice_menu.add_command(label=_("重音 Teto..."), command=self._on_teto)
+        voice_menu.add_command(label="Synthesizer V...", command=self._on_synthv)
         voice_menu.add_command(label=_("乐器面板..."), command=self._on_instrument_panel)
 
-        settings_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label=_("设置"), menu=settings_menu)
+        settings_menu = submenu(_("设置"))
         settings_menu.add_command(label=_("AI 设置..."), command=self._on_ai_settings)
         settings_menu.add_command(label=_("VOICEVOX 设置..."), command=self._on_voicevox_settings)
         settings_menu.add_command(label=_("缓存设置..."), command=self._on_cache_settings)
         settings_menu.add_command(label=_("语言..."), command=self._on_language_settings)
 
-        help_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label=_("帮助"), menu=help_menu)
+        help_menu = submenu(_("帮助"))
         help_menu.add_command(label=_("用法说明"), command=self._on_help)
         
         self.root.bind("<Control-n>", lambda e: self._on_new())
@@ -441,6 +457,8 @@ class App:
     
     def _on_new(self):
         """新建文件：先询问名称，然后直接保存"""
+        if not self._finish_measure_edit(close=True):
+            return
         name = simpledialog.askstring(_("新建"), _("请输入文件名："), parent=self.root)
         if not name or not name.strip():
             return
@@ -467,6 +485,9 @@ class App:
             path = Path(path)
         self._save_to(path)
         self._do_highlights()
+        self._preview.reset()
+        self._update_track_count(0, ())
+        self._schedule_preview(delay=1)
     
     def _on_open(self):
         initialdir = str(self.current_file_path.parent) if self.current_file_path else None
@@ -479,6 +500,8 @@ class App:
             self._load_file(Path(path))
     
     def _on_save(self):
+        if not self._finish_measure_edit():
+            return
         if self.current_file_path:
             self._save_to(self.current_file_path)
         else:
@@ -486,11 +509,22 @@ class App:
 
     def _on_quit(self):
         """关闭软件时触发一次保存，然后退出"""
+        if not self._finish_measure_edit():
+            return
+        if self._quitting:
+            return
+        self._quitting = True
         if self.current_file_path:
             self._save_to(self.current_file_path, silent=True)
-        self.root.quit()
+        if self.is_playing:
+            # 保留 Tk 事件循环，等后台任务回收自己的宿主进程后退出。
+            self._on_stop()
+        else:
+            self.root.quit()
     
     def _on_save_as(self):
+        if not self._finish_measure_edit():
+            return
         initialdir = str(self.current_file_path.parent) if self.current_file_path else None
         initialfile = self.current_file_path.name if self.current_file_path else None
         path = filedialog.asksaveasfilename(
@@ -503,8 +537,21 @@ class App:
         if path:
             self._save_to(Path(path))
 
+    def _on_export_a4(self):
+        if not self._finish_measure_edit():
+            return
+        source = self.text.get("1.0", "end-1c")
+        if not source.strip():
+            messagebox.showwarning(_("打印谱"), _("请输入简谱内容"), parent=self.root)
+            return
+        path = self.current_file_path
+        base_dir = self.workspace_root or (path.parent if path else Path.cwd())
+        return PrintDialog(self.root, self.theme, source, base_dir, path, self._preview.document)
+
     def _on_export_lyrics_jpg(self):
         """导出带歌词简谱为 JPG"""
+        if not self._finish_measure_edit():
+            return
         content = self.text.get(1.0, tk.END)
         if not content.strip():
             messagebox.showwarning("提示", "请输入简谱内容")
@@ -553,6 +600,10 @@ class App:
 
     def _on_export_mp3(self):
         """导出当前简谱为 MP3（或 WAV，若 ffmpeg 不可用）"""
+        if not self._finish_measure_edit():
+            return
+        if self.is_playing:
+            return
         content = self.text.get(1.0, tk.END)
         if not content.strip():
             messagebox.showwarning("提示", "请输入简谱内容")
@@ -570,9 +621,12 @@ class App:
             return
         try:
             parse(content)
+        except ParseError as e:
+            show_error_detail(self.root, _("解析错误"), str(e))
+            return
         except Exception as e:
             import traceback
-            show_error_detail(self.root, "解析错误", str(e), traceback.format_exc())
+            show_error_detail(self.root, _("解析错误"), str(e), traceback.format_exc())
             return
 
         initialdir = str(self.current_file_path.parent) if self.current_file_path else None
@@ -587,7 +641,10 @@ class App:
         if not path:
             return
 
-        pw = ProgressWindow(self.root, title="导出 MP3", status_frame=self.status_frame)
+        self._begin_audio(exporting=True)
+        pw = self._progress_win = ProgressWindow(
+            self.root, title="导出 MP3", status_frame=self.status_frame, on_stop=self._on_stop,
+        )
         pw.show()
         pw.update("生成音频中...", 0)
 
@@ -599,39 +656,53 @@ class App:
             s = status if status else f"生成中 {int(current)}/{int(total)} 段"
             self.root.after(0, lambda st=s, p=pct: pw.update(st, p))
 
-        def run():
+        def render():
             try:
-                from src.audio.export_mp3 import export_audio_to_mp3
-
-                self.player.set_progress_callback(progress_cb)
                 result = self.player.render_audio(content)
-                self.player.set_progress_callback(None)
-                if result is None:
-                    self.root.after(0, lambda: _done(False, "曲目为空，无法导出"))
-                    return
-                audio, _ = result
-                self.root.after(0, lambda: pw.update("导出文件中...", 90))
-                out_path, is_mp3 = export_audio_to_mp3(audio, self.player.sample_rate, path)
-                self.root.after(0, lambda: _done(True, out_path, is_mp3))
+                self.root.after(0, rendered, result)
             except Exception as e:
                 import traceback
-                err_msg, tb = str(e), traceback.format_exc()
-                self.root.after(0, lambda e=err_msg, t=tb: _done(False, e, tb=t))
+                self.root.after(0, _done, False, e, False, traceback.format_exc())
 
-        def _done(ok: bool, msg: str, is_mp3: bool = False, tb: str | None = None):
-            pw.close()
+        def rendered(result):
+            if self._stopping or result is None:
+                _done(False, "曲目为空，无法导出")
+                return
+            # 真正开始写文件前允许取消，之后等待写入结束以保留完整文件。
+            self.btn_stop.config(state=tk.DISABLED)
+            pw.disable_stop()
+            pw.update("导出文件中...", 90)
+            self.play_thread = threading.Thread(target=write, args=(result[0],), daemon=True)
+            self.play_thread.start()
+
+        def write(audio):
+            try:
+                from src.audio.export_mp3 import export_audio_to_mp3
+                out_path, is_mp3 = export_audio_to_mp3(audio, self.player.sample_rate, path)
+                self.root.after(0, _done, True, out_path, is_mp3)
+            except Exception as e:
+                import traceback
+                self.root.after(0, _done, False, e, False, traceback.format_exc())
+
+        def _done(ok: bool, msg: str | Exception, is_mp3: bool = False, tb: str | None = None):
+            if not self._finish_audio():
+                return
             if ok:
                 if is_mp3:
                     messagebox.showinfo("导出成功", f"已保存到 {msg}")
                 else:
                     messagebox.showinfo("导出完成", f"ffmpeg 不可用，已导出为 WAV：\n{msg}")
             else:
-                show_error_detail(self.root, "导出失败", msg, tb)
+                self._show_audio_error(_("导出失败"), msg, tb)
 
-        threading.Thread(target=run, daemon=True).start()
+        self.player.set_progress_callback(progress_cb)
+        self.play_thread = threading.Thread(target=render, daemon=True)
+        self.play_thread.start()
 
     def _on_export_midi(self):
         """导出当前简谱为 MIDI 文件"""
+        if not self._finish_measure_edit():
+            return
         content = self.text.get(1.0, tk.END)
         if not content.strip():
             messagebox.showwarning(_("提示"), _("请输入简谱内容"))
@@ -680,6 +751,8 @@ class App:
 
     def _on_import_midi(self):
         """导入 MIDI 文件，转换为 choir 格式并自动创建新文件（重名则加 (1)、(2)）"""
+        if not self._finish_measure_edit(close=True):
+            return
         initialdir = str(self.current_file_path.parent) if self.current_file_path else None
         mid_path = filedialog.askopenfilename(
             title=_("导入 MIDI 文件"),
@@ -725,6 +798,8 @@ class App:
 
     def _insert_and_format(self, s: str):
         """插入内容后自动格式化（用于伴奏生成、导入 MIDI 等）"""
+        if not self._finish_measure_edit(close=True):
+            return
         self.text.insert(tk.INSERT, s)
         self._on_format()
 
@@ -734,10 +809,14 @@ class App:
 
     def _on_find(self):
         """查找：打开查找对话框"""
+        if not self._finish_measure_edit(close=True):
+            return
         self._show_find_replace_dialog(focus_replace=False)
 
     def _on_find_replace(self):
         """替换：打开查找替换对话框"""
+        if not self._finish_measure_edit(close=True):
+            return
         self._show_find_replace_dialog(focus_replace=True)
 
     def _show_find_replace_dialog(self, focus_replace: bool = False):
@@ -852,6 +931,8 @@ class App:
 
     def _on_cut(self):
         """剪切选中内容到剪贴板"""
+        if not self._finish_measure_edit(close=True):
+            return
         try:
             sel = self.text.get(tk.SEL_FIRST, tk.SEL_LAST)
             self.root.clipboard_clear()
@@ -878,6 +959,8 @@ class App:
 
     def _on_paste(self):
         """从剪贴板粘贴到光标位置；全角｜自动替换为半角|"""
+        if not self._finish_measure_edit(close=True):
+            return
         try:
             content = self.root.clipboard_get().replace("｜", "|")
             self.text.insert(tk.INSERT, content)
@@ -895,8 +978,11 @@ class App:
 
     def _on_undo(self):
         """撤销"""
+        if not self._finish_measure_edit(close=True):
+            return
         try:
-            self.text.edit_undo()
+            with self._keep_preview_position():
+                self.text.edit_undo()
             self._schedule_auto_save()
             self._schedule_preview()
         except tk.TclError:
@@ -904,8 +990,11 @@ class App:
 
     def _on_redo(self):
         """重做"""
+        if not self._finish_measure_edit(close=True):
+            return
         try:
-            self.text.edit_redo()
+            with self._keep_preview_position():
+                self.text.edit_redo()
             self._schedule_auto_save()
             self._schedule_preview()
         except tk.TclError:
@@ -955,6 +1044,8 @@ class App:
 
     def _on_copy_all(self):
         """复制全部内容到剪贴板"""
+        if not self._finish_measure_edit():
+            return
         content = self.text.get(1.0, tk.END)
         self.root.clipboard_clear()
         self.root.clipboard_append(content)
@@ -1065,6 +1156,47 @@ class App:
             import traceback
             show_error_detail(self.root, "错误", f"无法加载 VOICEVOX 模块: {e}", traceback.format_exc())
 
+    def _on_teto(self):
+        from src.voice.teto_dialog import TetoDialog
+        base_dir = self.workspace_root or (self.current_file_path.parent if self.current_file_path else Path.cwd())
+        TetoDialog(self.root, self.text.get("1.0", tk.END), base_dir)
+
+    def _on_synthv(self, *, needs_setup=False):
+        if not self._finish_measure_edit():
+            return
+        from src.voice.synthv_dialog import SynthVDialog
+        if self.is_playing:
+            self.status_label.config(text=_("请先停止播放或导出。"))
+            return
+        base_dir = self.workspace_root or (self.current_file_path.parent if self.current_file_path else Path.cwd())
+        SynthVDialog(self.root, self.text.get("1.0", "end-1c"), base_dir, self.current_file_path,
+                     needs_setup=needs_setup, on_play=self._on_play)
+
+    def _show_audio_error(self, title: str, error: str | Exception, tb: str | None = None, *, preview: bool = False):
+        """在主线程引导安装对应的声库。单小节预览仅提示声库问题。"""
+        from src.voice.teto_bank import TetoBankNotInstalled, TetoError
+        if isinstance(error, TetoBankNotInstalled):
+            self._on_teto()
+            return
+        if isinstance(error, (TetoError, ParseError)):
+            show_error_detail(self.root, title, str(error))
+            return
+        from src.voice.synthv import SynthVError, SynthVSetupRequired
+        if isinstance(error, SynthVSetupRequired):
+            self.status_label.config(text=_("请导入分轨或先试唱 Synthesizer V 歌手。"))
+            if not preview:
+                self._on_synthv(needs_setup=True)
+            return
+        if isinstance(error, SynthVError):
+            message = str(error) or _("请检查 Synthesizer V 和所选声库。")
+            show_error_detail(self.root, _("Synthesizer V 合成失败"), message)
+            return
+        from src.voice.voicevox_model_dialog import should_show_vvm_download_for_error, show_style_not_found_dialog
+        if should_show_vvm_download_for_error(str(error), type(error).__name__):
+            show_style_not_found_dialog(self.root, for_sing=True, err_msg=str(error))
+        elif not preview:
+            show_error_detail(self.root, title, str(error), tb)
+
     def _on_instrument_panel(self):
         """打开乐器面板对话框"""
         try:
@@ -1103,7 +1235,7 @@ class App:
         dlg = tk.Toplevel(self.root)
         dlg.title(_("用法说明"))
         dlg.transient(self.root)
-        dlg.geometry("720x480")
+        dlg.geometry(f"{self.theme.px(720)}x{self.theme.px(480)}")
         main = ttk.Frame(dlg, padding=10)
         main.pack(fill=tk.BOTH, expand=True)
         content = ttk.Frame(main)
@@ -1217,7 +1349,7 @@ class App:
         ttk.Label(main, text="OpenAI Endpoint（可选，自定义时填写）：").pack(anchor=tk.W, pady=(10, 0))
         openai_ep_var = tk.StringVar(value=cfg["openai_endpoint"])
         ttk.Entry(main, textvariable=openai_ep_var, width=50).pack(fill=tk.X, pady=(5, 0))
-        ttk.Label(main, text="默认 https://api.openai.com/v1", font=("", 9), foreground="gray").pack(anchor=tk.W)
+        ttk.Label(main, text="默认 https://api.openai.com/v1", font=("", 9), foreground=studio.MUTED).pack(anchor=tk.W)
 
         # Dashscope API Key
         ttk.Label(main, text="通义千问 API Key（Dashscope）：").pack(anchor=tk.W, pady=(10, 0))
@@ -1277,7 +1409,7 @@ class App:
                 value=b,
             ).pack(side=tk.LEFT, padx=(0, 15))
 
-        ttk.Label(main, text=_("• 自动选择：本地库可用时优先使用，否则用 Docker\n• 本地库：需安装 voicevox_core 和音声模型（音色 → 音声模型管理）\n• Docker：需运行 voicevox_engine 容器（默认端口 50021）"), font=("", 9), foreground="gray").pack(anchor=tk.W, pady=(0, 15))
+        ttk.Label(main, text=_("• 自动选择：本地库可用时优先使用，否则用 Docker\n• 本地库：需安装 voicevox_core 和音声模型（音色 → 音声模型管理）\n• Docker：需运行 voicevox_engine 容器（默认端口 50021）"), font=("", 9), foreground=studio.MUTED).pack(anchor=tk.W, pady=(0, 15))
 
         def _on_ok():
             set_voicevox_backend(backend_var.get())
@@ -1414,11 +1546,18 @@ class App:
             self._set_workspace(Path(path))
     
     def _load_file(self, path: Path):
+        if not self._finish_measure_edit(close=True):
+            return
         try:
+            if self._auto_save_timer:
+                self.root.after_cancel(self._auto_save_timer)
+                self._do_auto_save()
             content = path.read_text(encoding="utf-8")
             self.text.delete(1.0, tk.END)
             self.text.insert(tk.END, content)
             self.text.edit_reset()
+            self.text.edit_modified(False)
+            self.text.mark_set(tk.INSERT, "1.0")
             self.current_file_path = path
             self.root.title(f"简谱演奏 - {path.name}")
             if self.workspace_root and path.parent.resolve() == self.workspace_root.resolve():
@@ -1428,7 +1567,9 @@ class App:
             self._clamp_breakpoints_to_line_count(len(content.splitlines()))
             self._do_highlights()
             self._highlight_current_file_in_workspace()
-            self.root.after(100, self._update_preview)
+            self._preview.reset()
+            self._update_track_count(0, ())
+            self._schedule_preview(delay=60)
         except Exception as e:
             import traceback
             show_error_detail(self.root, "打开失败", str(e), traceback.format_exc())
@@ -1441,7 +1582,9 @@ class App:
 
     def _save_to(self, path: Path, silent: bool = False):
         try:
-            content = self.text.get(1.0, tk.END)
+            if silent and path == self.current_file_path and not self.text.edit_modified():
+                return
+            content = self.text.get("1.0", "end-1c")
             if not self._can_write(path):
                 if messagebox.askyesno(
                     "无写入权限",
@@ -1451,6 +1594,7 @@ class App:
                     self._on_save_as()
                 return
             path.write_text(content, encoding="utf-8")
+            self.text.edit_modified(False)
             prev_path = self.current_file_path
             self.current_file_path = path
             self.root.title(f"简谱演奏 - {path.name}")
@@ -1462,7 +1606,7 @@ class App:
             if not silent:
                 self.status_label.config(text=_("已保存"))
                 self.root.after(2000, lambda: self.status_label.config(text=_("就绪")))
-            if self.workspace_root and path.parent == self.workspace_root:
+            if path != prev_path:
                 self._refresh_workspace_list()
         except PermissionError as e:
             if messagebox.askyesno(
@@ -1493,9 +1637,11 @@ class App:
             show_error_detail(self.root, "保存失败", str(e), traceback.format_exc())
     
     def _set_workspace(self, path: Path):
+        if not self._finish_measure_edit(close=True):
+            return
         self.workspace_root = path
         name = path.name if path else ""
-        self._workspace_frame.config(text=_("工作区: {name}").format(name=name))
+        self._workspace_title.config(text=_("工作区: {name}").format(name=name))
         self._refresh_workspace_list()
         _save_last_workspace(path)
         # 切换工作区时加载该工作区上次打开的文件，否则加载第一个（仅当编辑器已创建时）
@@ -1503,45 +1649,46 @@ class App:
         if files and hasattr(self, "text"):
             last_file = _load_last_file_in_workspace(path)
             target = last_file if (last_file and last_file in files) else files[0]
-            idx = files.index(target)
-            self._workspace_list.selection_set(idx)
             self._load_file(target)
     
     def _refresh_workspace_list(self):
         """刷新左侧工作区文件列表"""
-        self._workspace_list.delete(0, tk.END)
-        files = self._get_workspace_files()
-        for f in files:
-            self._workspace_list.insert(tk.END, f.name)
+        tree = self._workspace_list
+        tree.delete(*tree.get_children())
+        self._workspace_hover = ""
+        for path in self._get_workspace_files():
+            tree.insert("", tk.END, iid=path.name, text=" " + path.name, image=self.theme.image("file", 15))
         self._highlight_current_file_in_workspace()
 
     def _highlight_current_file_in_workspace(self):
-        """高亮工作区中当前打开的文件"""
-        default_bg = "#2d2d2d" if self._dark_mode else "#ffffff"
-        current_bg = getattr(self._workspace_list, "current_file_bg", "#d4f0d4")
-        files = self._get_workspace_files()
-        for i in range(self._workspace_list.size()):
-            if i < len(files) and self.current_file_path and files[i].resolve() == self.current_file_path.resolve():
-                self._workspace_list.itemconfig(i, bg=current_bg)
-            else:
-                self._workspace_list.itemconfig(i, bg=default_bg)
-    
+        tree = self._workspace_list
+        name = self.current_file_path.name if self.current_file_path else _("未命名")
+        if hasattr(self, "_current_name"):
+            self._current_name.configure(text="  " + name)
+        for item in tree.get_children():
+            selected = (self.current_file_path and self.current_file_path.parent == self.workspace_root
+                        and item == name)
+            tree.item(item, tags=("open",) if selected else ())
+            if selected:
+                tree.selection_set(item)
+                tree.focus(item)
+                tree.see(item)
+
     def _on_workspace_drag_start(self, event=None):
         """记录拖拽源文件，供输入框 ButtonRelease 插入 \\import{文件名}"""
-        idx = self._workspace_list.nearest(event.y)
-        files = self._get_workspace_files()
-        if 0 <= idx < len(files):
-            self._drag_file = files[idx].name
+        item = self._workspace_list.identify_row(event.y)
+        self._drag_file = item or None
 
     def _on_workspace_file_select(self, event=None):
         self._drag_file = None  # 双击打开文件，非拖拽，清除以免后续点文本框误插入
-        sel = self._workspace_list.curselection()
+        sel = self._workspace_list.selection()
         if not sel or not self.workspace_root:
             return
-        idx = sel[0]
-        files = self._get_workspace_files()
-        if idx < len(files):
-            self._load_file(files[idx])
+        if event and event.type == tk.EventType.ButtonPress and not self._workspace_list.identify_row(event.y):
+            return
+        path = self.workspace_root / sel[0]
+        if path.is_file():
+            self._load_file(path)
 
     def _get_workspace_files(self) -> list:
         """获取工作区内的 .choir/.txt 文件列表（已排序）"""
@@ -1553,73 +1700,36 @@ class App:
             if f.is_file() and f.suffix.lower() in exts
         )
 
-    def _apply_workspace_list_theme(self):
-        """应用工作区列表的主题颜色"""
-        if self._dark_mode:
-            self._workspace_list.configure(
-                bg="#2d2d2d",
-                fg="#d4d4d4",
-                selectbackground="#404040",
-                selectforeground="#ffffff",
-            )
-            self._workspace_list.hover_bg = "#3d3d3d"
-            self._workspace_list.current_file_bg = "#2a4a2a"
-        else:
-            self._workspace_list.configure(
-                bg="#ffffff",
-                fg="#000000",
-                selectbackground="#cce8ff",
-                selectforeground="#000000",
-            )
-            self._workspace_list.hover_bg = "#e8f4fc"
-            self._workspace_list.current_file_bg = "#d4f0d4"
-
     def _on_workspace_motion(self, event):
-        """悬浮高亮，当前打开文件保持高亮"""
-        idx = self._workspace_list.nearest(event.y)
-        if idx == self._workspace_hover_index:
+        tree = self._workspace_list
+        item = tree.identify_row(event.y)
+        if item == self._workspace_hover:
             return
-        self._workspace_hover_index = idx
-        default_bg = "#2d2d2d" if self._dark_mode else "#ffffff"
-        current_bg = getattr(self._workspace_list, "current_file_bg", "#d4f0d4")
-        hover_bg = getattr(self._workspace_list, "hover_bg", "#e8f4fc")
-        files = self._get_workspace_files()
-        for i in range(self._workspace_list.size()):
-            if i == idx:
-                self._workspace_list.itemconfig(i, bg=hover_bg)
-            elif i < len(files) and self.current_file_path and files[i].resolve() == self.current_file_path.resolve():
-                self._workspace_list.itemconfig(i, bg=current_bg)
-            else:
-                self._workspace_list.itemconfig(i, bg=default_bg)
+        self._on_workspace_leave()
+        if item and not tree.tag_has("open", item):
+            tree.item(item, tags=("hover",))
+            self._workspace_hover = item
 
-    def _on_workspace_leave(self, event):
-        """离开列表时清除悬浮高亮，保留当前文件高亮"""
-        self._workspace_hover_index = -1
-        self._highlight_current_file_in_workspace()
+    def _on_workspace_leave(self, event=None):
+        if self._workspace_hover:
+            self._workspace_list.item(self._workspace_hover, tags=())
+            self._workspace_hover = ""
 
     def _on_workspace_context_menu(self, event):
         """右键菜单：重命名、删除"""
-        idx = self._workspace_list.nearest(event.y)
-        if idx < 0:
+        item = self._workspace_list.identify_row(event.y)
+        if not item:
             return
-        files = self._get_workspace_files()
-        if idx >= len(files):
-            return
-        self._workspace_list.selection_clear(0, tk.END)
-        self._workspace_list.selection_set(idx)
+        path = self.workspace_root / item
+        self._workspace_list.selection_set(item)
         menu = tk.Menu(self.root, tearoff=0)
-        menu.add_command(label=_("在 Finder 中显示") if sys.platform == "darwin" else _("在文件资源管理器中显示"), command=lambda: self._on_workspace_reveal_in_finder(idx))
+        menu.add_command(label=_("在 Finder 中显示") if sys.platform == "darwin" else _("在文件资源管理器中显示"), command=lambda: self._on_workspace_reveal_in_finder(path))
         menu.add_separator()
-        menu.add_command(label=_("重命名"), command=lambda: self._on_workspace_rename(idx))
-        menu.add_command(label=_("删除"), command=lambda: self._on_workspace_delete(idx))
+        menu.add_command(label=_("重命名"), command=lambda: self._on_workspace_rename(path))
+        menu.add_command(label=_("删除"), command=lambda: self._on_workspace_delete(path))
         menu.tk_popup(event.x_root, event.y_root)
 
-    def _on_workspace_reveal_in_finder(self, idx: int):
-        """在 Finder/文件资源管理器中显示并选中该文件"""
-        files = self._get_workspace_files()
-        if idx >= len(files):
-            return
-        path = files[idx]
+    def _on_workspace_reveal_in_finder(self, path: Path):
         try:
             if sys.platform == "darwin":
                 subprocess.run(["open", "-R", str(path)], check=True)
@@ -1630,12 +1740,7 @@ class App:
         except Exception as e:
             show_error_detail(self.root, _("打开失败"), str(e), None)
 
-    def _on_workspace_rename(self, idx: int):
-        """重命名工作区文件"""
-        files = self._get_workspace_files()
-        if idx >= len(files):
-            return
-        old_path = files[idx]
+    def _on_workspace_rename(self, old_path: Path):
         new_name = _ask_rename("请输入新文件名：", old_path.name, self.root)
         if not new_name or not new_name.strip():
             return
@@ -1665,12 +1770,7 @@ class App:
             import traceback
             show_error_detail(self.root, "重命名失败", str(e), traceback.format_exc())
 
-    def _on_workspace_delete(self, idx: int):
-        """删除工作区文件"""
-        files = self._get_workspace_files()
-        if idx >= len(files):
-            return
-        path = files[idx]
+    def _on_workspace_delete(self, path: Path):
         if not messagebox.askyesno("确认删除", f"确定要删除文件吗？\n{path.name}"):
             return
         try:
@@ -1687,34 +1787,47 @@ class App:
             import traceback
             show_error_detail(self.root, "删除失败", str(e), traceback.format_exc())
     
-    def _build_ui(self):
-        colors = self._theme_colors()
-        if self._dark_mode:
-            self.root.configure(bg="#2d2d2d")
-        
-        # 主容器：左侧工作区 + 右侧内容
-        main_container = ttk.Frame(self.root, padding=5)
-        main_container.pack(fill=tk.BOTH, expand=True)
-        
-        # 左侧工作区面板
-        ws_title = _("工作区")
-        self._workspace_frame = ttk.LabelFrame(main_container, text=ws_title, padding=5)
-        self._workspace_frame.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
-        ttk.Button(
-            self._workspace_frame,
-            text=_("打开工作区..."),
-            command=self._on_open_workspace,
-        ).pack(fill=tk.X, pady=(0, 5))
-        self._workspace_list = tk.Listbox(
-            self._workspace_frame,
-            width=18,
-            height=20,
-            font=_mono_font(12),
-            selectmode=tk.SINGLE,
-            activestyle="none",
-            highlightthickness=0,
+    def _build_workspace(self, container):
+        theme, px = self.theme, self.theme.px
+        side = tk.Frame(container, bg=studio.NAV, width=px(210))
+        side.pack(side=tk.LEFT, fill=tk.Y)
+        side.pack_propagate(False)
+        tk.Frame(container, bg=studio.EDGE, width=1).pack(side=tk.LEFT, fill=tk.Y)
+        logo = tk.Frame(side, bg=studio.NAV, height=px(58))
+        logo.pack(fill=tk.X)
+        logo.pack_propagate(False)
+        tk.Label(logo, text="  ASCII CHOIR", image=theme.image("logo", 29, studio.MINT),
+                 compound=tk.LEFT, bg=studio.NAV, fg=studio.TEXT,
+                 font=("Segoe UI", -px(17), "bold")).pack(side=tk.LEFT, padx=px(16))
+        tk.Frame(side, bg=studio.EDGE, height=1).pack(fill=tk.X)
+        header = tk.Frame(side, bg=studio.NAV)
+        header.pack(fill=tk.X, padx=px(11), pady=(px(10), px(6)))
+        ttk.Button(header, image=theme.image("plus"), style="Nav.TButton",
+                   command=self._on_new, cursor="hand2").pack(side=tk.RIGHT)
+        self._workspace_title = tk.Label(header, text=_("工作区"), bg=studio.NAV,
+                                         fg=studio.MUTED, font=theme.strong, anchor=tk.W)
+        self._workspace_title.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=px(5))
+        ttk.Button(side, text="  " + _("打开工作区..."), image=theme.image("folder", 17, studio.MINT),
+                   style="Nav.TButton", compound=tk.LEFT, cursor="hand2",
+                   command=self._on_open_workspace).pack(side=tk.BOTTOM, fill=tk.X, padx=px(8), pady=px(8))
+        if sys.platform == "win32":
+            self._live_badge = ttk.Button(side, command=self._on_synthv, cursor="hand2")
+            self._live_badge.pack(side=tk.BOTTOM, fill=tk.X, padx=px(10), pady=px(2))
+            self._poll_live_badge()
+        tk.Frame(side, bg=studio.EDGE, height=1).pack(side=tk.BOTTOM, fill=tk.X, pady=px(10))
+        files = tk.Frame(side, bg=studio.NAV)
+        files.pack(fill=tk.BOTH, expand=True, padx=(px(9), px(3)))
+        self._workspace_list = ttk.Treeview(
+            files, style="Files.Treeview", show="tree", selectmode="browse", height=1,
         )
-        self._workspace_list.pack(fill=tk.BOTH, expand=True, pady=(0, 2))
+        self._workspace_list.column("#0", width=px(160), minwidth=1)
+        self._workspace_list.tag_configure("open", foreground=studio.MINT, background=studio.ACTIVE)
+        self._workspace_list.tag_configure("hover", background=studio.HOVER)
+        ws_scroll = studio.Scrollbar(files, orient=tk.VERTICAL, command=self._workspace_list.yview)
+        self._workspace_list.configure(yscrollcommand=ws_scroll.set)
+        ws_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self._workspace_list.pack(fill=tk.BOTH, expand=True)
+        self._workspace_list.bind("<Return>", self._on_workspace_file_select)
         self._workspace_list.bind("<Double-Button-1>", self._on_workspace_file_select)
         self._workspace_list.bind("<ButtonPress-1>", self._on_workspace_drag_start)
         self._workspace_list.bind("<Motion>", self._on_workspace_motion)
@@ -1722,12 +1835,8 @@ class App:
         self._workspace_list.bind("<Button-3>", self._on_workspace_context_menu)
         self._workspace_list.bind("<Button-2>", self._on_workspace_context_menu)  # macOS 右键
         self._drag_file: str | None = None  # 拖拽到输入框时插入 \import{文件名}
-        self._workspace_hover_index: int = -1
-        self._apply_workspace_list_theme()
-        ws_scroll = ttk.Scrollbar(self._workspace_frame, orient=tk.VERTICAL, command=self._workspace_list.yview)
-        self._workspace_list.configure(yscrollcommand=ws_scroll.set)
-        ws_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        
+        self._workspace_hover = ""
+
         # 工作区：优先使用上次打开的，否则示例工作区
         _ensure_example_workspace()
         last = _load_last_workspace()
@@ -1737,86 +1846,175 @@ class App:
         files = self._get_workspace_files()
         if files:
             last_file = _load_last_file_in_workspace(self.workspace_root)
-            target = None
-            if last_file and last_file in files:
-                target = last_file
-            if not target:
-                target = files[0]
-            idx = files.index(target)
-            self._workspace_list.selection_set(idx)
+            target = last_file if last_file in files else files[0]
             if target.exists():
                 self.current_file_path = target
                 self.root.title(f"{_('简谱演奏 - ASCII Choir').split(' - ')[0]} - {target.name}")
                 _save_last_file_in_workspace(self.workspace_root, target)
         
-        # 右侧主内容区
-        main = ttk.Frame(main_container)
-        main.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        
-        # 工具栏
-        toolbar = ttk.Frame(main)
-        toolbar.pack(fill=tk.X, pady=(0, 5))
-        
-        self.btn_play = ttk.Button(toolbar, text=_("▶ 播放"), command=self._on_play)
-        self.btn_play.pack(side=tk.LEFT, padx=(0, 5))
-        self.btn_play_segment = ttk.Button(toolbar, text=_("▶ A-B 区间"), command=self._on_play_segment)
-        self.btn_play_segment.pack(side=tk.LEFT, padx=(0, 5))
-        
-        self.btn_stop = ttk.Button(toolbar, text=_("■ 停止"), command=self._on_stop, state=tk.DISABLED)
-        self.btn_stop.pack(side=tk.LEFT, padx=(0, 5))
-        
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
+        self._highlight_current_file_in_workspace()
 
-        self.btn_duration_divide = ttk.Button(toolbar, text=_("时值÷2"), command=self._on_duration_divide_two, state=tk.DISABLED)
-        self.btn_duration_divide.pack(side=tk.LEFT, padx=(0, 2))
-        self.btn_duration_multiply = ttk.Button(toolbar, text=_("时值×2"), command=self._on_duration_multiply_two, state=tk.DISABLED)
-        self.btn_duration_multiply.pack(side=tk.LEFT, padx=(0, 5))
+    def _build_live_mix(self, menubar):
+        """Set the instrumental balance for both rendered and live vocals."""
+        px = self.theme.px
+        self._live_mix = tk.Frame(menubar, bg=studio.NAV)
+        tk.Label(self._live_mix, text=_("SynthV 伴奏"), font=self.theme.small,
+                 bg=studio.NAV, fg=studio.MUTED).pack(side=tk.LEFT)
+        value = tk.Label(self._live_mix, width=5, font=self.theme.small, anchor=tk.E,
+                         bg=studio.NAV, fg=studio.MINT)
 
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=10)
+        def change_gain(percent):
+            gain = round(float(percent))
+            value.configure(text=f"{gain}%")
+            self.player.live_accompaniment_gain = gain / 100
 
-        self.btn_voicevox = ttk.Button(toolbar, text=_("VOICEVOX 音色"), command=self._on_voicevox_voices)
-        self.btn_voicevox.pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Button(toolbar, text=_("乐器面板"), command=self._on_instrument_panel).pack(side=tk.LEFT, padx=(0, 5))
-        ttk.Button(toolbar, text=_("伴奏辅助"), command=self._on_accompaniment_panel).pack(side=tk.LEFT, padx=(0, 5))
-        
+        self._mix_slider = ttk.Scale(self._live_mix, from_=0, to=100, length=px(104),
+                                     style="Mix.Horizontal.TScale", command=change_gain)
+        self._mix_slider.pack(side=tk.LEFT, padx=(px(10), px(2)))
+        value.pack(side=tk.LEFT)
+        self._mix_slider.set(50)
+
+    def _poll_live_badge(self):
+        from src.voice import synthv_live
+
+        if self._quitting:
+            return
+        linked = synthv_live.connected()
+        stem = getattr(self, "_score_stem", None)
+        local = stem is not None and stem.is_file()
+        state = linked, stem is not None, local
+        if state != getattr(self, "_live_linked", None):
+            self._live_linked = state
+            if linked or stem is not None:
+                self._live_mix.pack(side=tk.RIGHT, padx=self.theme.px(10))
+            else:
+                self._live_mix.pack_forget()
+            label = _("本地 WAV") if local else _("已连接") if linked else _("未连接")
+            self._live_badge.configure(
+                text=f"{'●' if linked or local else '○'}  SynthV  ·  {label}",
+                style="Live.TButton" if linked or local else "Nav.TButton",
+            )
+        self.root.after(1500, self._poll_live_badge)
+
+    def _build_toolbar(self, main):
+        theme, px = self.theme, self.theme.px
+        toolbar = tk.Frame(main, height=px(58), bg=studio.PANEL)
+        toolbar.pack(fill=tk.X)
+        self._toolbar = toolbar
+        groups = []
+
+        def group():
+            frame = ttk.Frame(toolbar)
+            groups.append(frame)
+            return frame
+
+        def button(parent, label, command, symbol=None, color=studio.MUTED, style="TButton", disabled=False):
+            options = {}
+            if symbol:
+                options.update(image=theme.image(symbol, 17, color), compound=tk.LEFT)
+                label = " " + label
+            btn = ttk.Button(parent, text=label, width=0, style=style, command=command,
+                             state=tk.DISABLED if disabled else tk.NORMAL, cursor="hand2", **options)
+            btn.pack(side=tk.LEFT, padx=px(2))
+            return btn
+
+        transport = group()
+        self.btn_play = button(transport, _("▶ 播放").lstrip("▶ "), self._on_play,
+                               "play", studio.INK, "Play.TButton")
+        self.btn_play_segment = button(transport, _("▶ A-B 区间").lstrip("▶ "), self._on_play_segment,
+                                       "segment", studio.MINT)
+        self.btn_stop = button(transport, _("■ 停止").lstrip("■ "), self._on_stop,
+                               "stop", studio.CORAL, disabled=True)
+        duration = group()
+        self.btn_duration_divide = button(duration, _("时值÷2"), self._on_duration_divide_two, disabled=True)
+        self.btn_duration_multiply = button(duration, _("时值×2"), self._on_duration_multiply_two, disabled=True)
+        voices = group()
+        self.btn_voicevox = button(voices, "VOICEVOX", self._on_voicevox_voices, "mic", studio.MINT, "Flat.TButton")
+        button(voices, "Teto UTAU", self._on_teto, style="Flat.TButton")
+        button(voices, "SynthV", self._on_synthv, "logo", studio.LILAC, "Flat.TButton")
+        tools = group()
+        button(tools, _("乐器面板"), self._on_instrument_panel, "piano", style="Flat.TButton")
+        button(tools, _("伴奏辅助"), self._on_accompaniment_panel, "drums", style="Flat.TButton")
         self.auto_wrap_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            toolbar,
-            text=_("行超宽时 " + ("⌘⇧F" if sys.platform == "darwin" else "Ctrl+Shift+F") + " 自动换新篇章"),
-            variable=self.auto_wrap_var,
-        ).pack(side=tk.LEFT, padx=(15, 0))
-        
+        ttk.Checkbutton(group(), text=_("格式化时自动换篇"),
+                        variable=self.auto_wrap_var).pack(side=tk.LEFT, padx=px(4))
+        self._toolbar_groups = groups
+
+        def arrange(event):
+            # Keep each action group together on narrow windows and in longer translations.
+            margin, gap, row = px(12), px(14), px(43)
+            x, y = margin, 0
+            for g in groups:
+                w, h = g.winfo_reqwidth(), g.winfo_reqheight()
+                if x > margin and x + w + margin > event.width:
+                    x, y = margin, y + row
+                g.place(x=x, y=y + (px(58) - h) // 2)
+                x += w + gap
+            toolbar.configure(height=px(58) + y)
+
+        toolbar.bind("<Configure>", arrange)
+
+    def _build_ui(self):
+        theme, px = self.theme, self.theme.px
+        self._zoom = 100
+        self._editor_font = tkfont.Font(root=self.root, family=_mono_font()[0], size=-px(17))
+        container = tk.Frame(self.root, bg=studio.NAV)
+        container.pack(fill=tk.BOTH, expand=True)
+        self._build_workspace(container)
+        main = ttk.Frame(container)
+        main.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._build_toolbar(main)
+
         self.progress_var = tk.DoubleVar(value=0)
         self._progress_status_var = tk.StringVar(value="")
         self._playback_elapsed = 0.0
         self._playback_total = 0.0
         self._playback_progress_poll_id: str | None = None
-        self._playback_progress_ui_switched = False
         self._playback_bar_pos: int | None = None  # 播放时用于小节高亮的虚拟光标位置
         self._playback_timeline: list | None = None  # 含 TTS 时长的时间轴
-        self._playback_content: str = ""  # 播放用的内容（expand 后）
+        self._playback_content: str = ""  # 展开导入前的谱面，保留光标位置
+        self._playback_offset = 0
 
-        # 状态栏（PyCharm 风格）：左侧状态、右侧行列/拍数、右下角可嵌入进度条
-        self.status_frame = ttk.Frame(main)
-        self.status_frame.pack(fill=tk.X)
-        self.status_label = ttk.Label(self.status_frame, text=_("就绪"))
-        self.status_label.pack(side=tk.LEFT)
-        self.status_bar = ttk.Label(self.status_frame, text=_("行: 1  列: 1  |  总拍: —  小节: —"))
-        self.status_bar.pack(side=tk.RIGHT)
-        self._status_progress_frame: ttk.Frame | None = None  # 播放阶段嵌入的进度条
-        
-        # 编辑区（左侧行号 + 正文）
-        ttk.Label(main, text=_("简谱输入（支持 \\tonality、\\beat、\\bpm、\\reverb、\\no_bar_check）:")).pack(anchor=tk.W)
-        colors = self._theme_colors()
-        editor_frame = ttk.Frame(main)
-        editor_frame.pack(fill=tk.BOTH, expand=True, pady=5)
-        gutter_bg = "#e0e0e0" if not self._dark_mode else "#252525"
-        line_num_bg = "#e8e8e8" if not self._dark_mode else "#2d2d2d"
+        tk.Frame(main, bg=studio.EDGE, height=1).pack(fill=tk.X)
+        header = tk.Frame(main, bg=studio.NAV, height=px(38))
+        header.pack(fill=tk.X)
+        header.pack_propagate(False)
+        self._current_name = tk.Label(
+            header, text="  " + (self.current_file_path.name if self.current_file_path else _("未命名")),
+            font=theme.strong, bg=studio.SURFACE, fg=studio.TEXT, padx=px(12),
+            image=theme.image("file", 17, studio.MINT), compound=tk.LEFT, anchor=tk.W,
+        )
+        self._measure_editor: MeasureEditor | None = None
+        self._inactive_measure_editor: MeasureEditor | None = None
+        self._prepare_rows_timer = None
+        self._mode_button = ttk.Button(header, text=_("小节编辑"), style="Live.TButton", width=0,
+                                       cursor="hand2", command=self._toggle_measure_editor)
+        self._mode_button.pack(side=tk.RIGHT, padx=px(8), pady=px(2))
+        self._lyric_editor = None
+        self._lyrics_button = ttk.Button(header, text=_("配词对齐"), style="Live.TButton", width=0,
+                                         cursor="hand2", command=self._open_lyrics)
+        self._lyrics_button.pack(side=tk.RIGHT, pady=px(2))
+        self.status_bar = tk.Label(header, bg=studio.NAV, fg=studio.MUTED, font=theme.small)
+        self.status_bar.pack(side=tk.RIGHT, padx=px(16))
+        self._current_name.pack(side=tk.LEFT, fill=tk.Y)
+        tk.Frame(self._current_name, bg=studio.MINT, height=px(2)).place(x=0, y=0, relwidth=1)
+
+        self.status_frame = ttk.Frame(main, padding=(px(12), px(3)))
+        self.status_frame.pack(side=tk.BOTTOM, fill=tk.X)
+        self.status_label = ttk.Label(self.status_frame, text=_("就绪"), style="Status.TLabel")
+        self.status_label.pack(side=tk.LEFT, padx=px(8))
+        self._status_progress_frame: ttk.Frame | None = None
+        self._split = tk.PanedWindow(main, orient=tk.VERTICAL, sashwidth=px(5), bd=0,
+                                     relief=tk.FLAT, sashrelief=tk.FLAT, bg=studio.EDGE,
+                                     opaqueresize=True, showhandle=False)
+        self._split.pack(fill=tk.BOTH, expand=True)
+        self._source_frame = editor = tk.Frame(self._split, bg=studio.SURFACE)
+        self._split.add(editor, stretch="always", minsize=px(88), height=px(416))
+        editor_frame = tk.Frame(editor, bg=studio.SURFACE)
+        editor_frame.pack(fill=tk.BOTH, expand=True)
         self._breakpoint_gutter = tk.Canvas(
-            editor_frame,
-            width=18,
-            highlightthickness=0,
-            bg=gutter_bg,
+            editor_frame, width=px(20), highlightthickness=0, bg=studio.SURFACE,
+            cursor="hand2",
         )
         self._breakpoint_gutter.pack(side=tk.LEFT, fill=tk.Y)
         self._breakpoint_gutter.bind("<Button-1>", self._on_breakpoint_click)
@@ -1829,77 +2027,110 @@ class App:
         self._text_tooltip_voice_id: int = -1
         self._breakpoints: set[int] = set()  # 当前文件的断点行号
         self._line_numbers = tk.Canvas(
-            editor_frame,
-            width=42,
-            highlightthickness=0,
-            bg=line_num_bg,
+            editor_frame, width=px(38), highlightthickness=0, bg=studio.SURFACE,
         )
         self._line_numbers.pack(side=tk.LEFT, fill=tk.Y)
-        # 等宽字体 + 不换行，便于 ⌘⇧F/Ctrl+Shift+F 格式化小节对齐
-        self.text = scrolledtext.ScrolledText(
-            editor_frame,
-            wrap=tk.NONE,
-            font=_mono_font(12),
-            height=20,
-            padx=8,
-            pady=8,
-            bg=colors["text_bg"],
-            fg=colors["text_fg"],
-            insertbackground=colors["text_fg"],
-            undo=True,
-            autoseparators=False,
+        tk.Frame(editor_frame, bg=studio.EDGE, width=1).pack(side=tk.LEFT, fill=tk.Y)
+        self.text = tk.Text(
+            editor_frame, wrap=tk.NONE, font=self._editor_font, height=1, width=1,
+            padx=px(16), pady=px(11), spacing1=px(2), spacing3=px(2), relief=tk.FLAT,
+            bg=studio.SURFACE, fg=studio.TEXT, bd=0, highlightthickness=0,
+            insertbackground=studio.MINT, insertwidth=px(2), selectbackground="#205774",
+            selectforeground="#ffffff", inactiveselectbackground="#224157",
+            undo=True, autoseparators=False,
         )
-        hscroll = tk.Scrollbar(main, orient=tk.HORIZONTAL, command=self.text.xview)
-        self.text.configure(xscrollcommand=hscroll.set)
-        self.text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        hscroll = studio.Scrollbar(editor, orient=tk.HORIZONTAL, command=self.text.xview)
+        vscroll = studio.Scrollbar(editor_frame, orient=tk.VERTICAL, command=self.text.yview)
         hscroll.pack(fill=tk.X)
-        # 行号与正文同步滚动
-        _orig_yview = self.text.yview
-        def _yview_wrapper(*args):
-            _orig_yview(*args)
+        vscroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        def sync_gutter(start, end):
+            vscroll.set(start, end)
             self._redraw_line_numbers()
             self._redraw_breakpoints()
-        self.text.vbar.configure(command=_yview_wrapper)
-        def _schedule_redraw(*args):
-            self.root.after(10, self._redraw_line_numbers)
-            self.root.after(10, self._redraw_breakpoints)
-        self.text.bind("<Button-1>", _schedule_redraw)
-        self.text.bind("<Configure>", lambda e: self._redraw_line_numbers())
-        self.text.bind("<MouseWheel>", _schedule_redraw)
-        self.text.bind("<Button-4>", _schedule_redraw)  # Linux 滚轮上
-        self.text.bind("<Button-5>", _schedule_redraw)  # Linux 滚轮下
+            self._syntax_scrolled()
+
+        self.text.configure(xscrollcommand=hscroll.set, yscrollcommand=sync_gutter)
         self.text.bind("<Motion>", self._on_text_motion)
         self.text.bind("<Leave>", self._on_text_leave)
 
-        # 实时预览面板（带歌词简谱）
-        self._preview_frame = ttk.LabelFrame(main, text=_("带歌词简谱预览"), padding=5)
-        self._preview_frame.pack(fill=tk.BOTH, expand=False, pady=(5, 0))
-        self._preview_canvas = tk.Canvas(
-            self._preview_frame,
-            bg="#ffffff",
-            highlightthickness=0,
-            height=180,
-            yscrollincrement=1,
+        self._preview_frame = ttk.Frame(self._split)
+        self._split.add(self._preview_frame, stretch="always", minsize=px(122), height=px(235))
+        controls = ttk.Frame(self._preview_frame, padding=(px(14), px(5)))
+        controls.pack(fill=tk.X)
+        self._preview_heading = ttk.Label(controls, text="  " + _("带歌词简谱预览"), font=theme.strong,
+                                          image=theme.image("preview", 18, studio.MINT), compound=tk.LEFT)
+        self._preview_heading.pack(side=tk.LEFT)
+        self._preview_count = tk.StringVar()
+        self._follow_score = tk.BooleanVar(value=True)
+        ttk.Label(controls, textvariable=self._preview_count, style="Small.TLabel", foreground=studio.MINT).pack(
+            side=tk.LEFT, padx=px(10))
+        ttk.Checkbutton(controls, text=_("跟随播放"), variable=self._follow_score,
+                        command=self._resume_follow).pack(side=tk.LEFT, padx=px(4))
+        self._tracks_button = ttk.Button(
+            controls, text=_("音轨"), image=theme.image("eye", 16, studio.MINT), compound=tk.LEFT,
+            style="Quiet.TButton", cursor="hand2", state=tk.DISABLED, width=0, command=self._open_preview_tracks,
         )
-        prev_scroll_y = ttk.Scrollbar(self._preview_frame, orient=tk.VERTICAL, command=self._preview_canvas.yview)
-        prev_scroll_x = ttk.Scrollbar(self._preview_frame, orient=tk.HORIZONTAL, command=self._preview_canvas.xview)
-        self._preview_canvas.configure(yscrollcommand=prev_scroll_y.set, xscrollcommand=prev_scroll_x.set)
-        self._preview_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        prev_scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
+        self._tracks_button.pack(side=tk.LEFT, padx=px(4))
+        self._drum_legend = None
+        self._tracks_menu = TrackMenu(self._tracks_button, self._set_preview_hidden, self._toggle_preview_track,
+                                      self._show_drum_legend)
+        self._meter = ttk.Label(controls, style="Small.TLabel")
+        for name, step in (("plus", 10), ("", 0), ("minus", -10)):
+            btn = ttk.Button(controls, width=0, style="Quiet.TButton", cursor="hand2",
+                             command=lambda n=step: self._change_zoom(n))
+            if name:
+                btn.config(image=theme.image(name, 16, studio.TEXT))
+            else:
+                self._zoom_button = btn
+                btn.config(text="100%", width=5)
+            btn.pack(side=tk.RIGHT, padx=px(2))
+        self._meter.pack(side=tk.LEFT, padx=px(12))
+        body = tk.Frame(self._preview_frame, bg=studio.SURFACE)
+        body.pack(fill=tk.BOTH, expand=True)
+        self._preview_canvas = tk.Canvas(
+            body, bg=studio.SURFACE, highlightthickness=0, height=1, width=1, yscrollincrement=1,
+        )
+        prev_scroll_y = studio.Scrollbar(body, orient=tk.VERTICAL, command=self._preview_canvas.yview)
+        prev_scroll_x = studio.Scrollbar(body, orient=tk.HORIZONTAL, command=self._preview_canvas.xview)
+        self._preview = ScorePreview(
+            self._preview_canvas, prev_scroll_x, prev_scroll_y, on_click=self._jump_from_preview,
+            counter=self._preview_count, follow=self._follow_score, px=px, on_legend=self._show_drum_legend,
+        )
+        self._preview_job = None
+        self._preview_request = None
+        self._preview_key = None
         prev_scroll_x.pack(side=tk.BOTTOM, fill=tk.X)
-        self._preview_photo: tk.PhotoImage | None = None
+        prev_scroll_y.pack(side=tk.RIGHT, fill=tk.Y)
+        self._preview_canvas.pack(fill=tk.BOTH, expand=True)
+        self._restore_tracks = ttk.Button(
+            self._preview_canvas, text=_("音轨已全部隐藏，点击显示全部"), style="Live.TButton",
+            cursor="hand2", command=lambda: self._set_preview_hidden(set()),
+        )
         self._preview_timer = None
-
-        _scroll_px = int(30 * 0.8)  # 降低 20% 滚动速度
+        self._preview_width = None
+        self._preview_canvas.bind("<Configure>", self._preview_resized)
+        modifier = "Command" if sys.platform == "darwin" else "Control"
+        for key, step in (("plus", 10), ("equal", 10), ("minus", -10), ("0", 0)):
+            self.root.bind(f"<{modifier}-{key}>", lambda e, n=step: self._change_zoom(n))
+        for widget in (self.text, self._preview_canvas):
+            widget.bind(f"<{modifier}-MouseWheel>", lambda e: self._change_zoom(10 if e.delta > 0 else -10))
+            widget.bind(f"<{modifier}-Button-4>", lambda e: self._change_zoom(10))
+            widget.bind(f"<{modifier}-Button-5>", lambda e: self._change_zoom(-10))
 
         def _preview_wheel(e):
-            if sys.platform == "darwin":
-                self._preview_canvas.yview_scroll(int(-e.delta * _scroll_px), "units")
+            if getattr(e, "num", None) in (4, 5):
+                steps = -1 if e.num == 4 else 1
             else:
-                self._preview_canvas.yview_scroll(int(-(e.delta / 120) * _scroll_px), "units")
-        self._preview_canvas.bind("<MouseWheel>", _preview_wheel)
-        self._preview_canvas.bind("<Button-4>", lambda e: self._preview_canvas.yview_scroll(-_scroll_px, "units"))
-        self._preview_canvas.bind("<Button-5>", lambda e: self._preview_canvas.yview_scroll(_scroll_px, "units"))
+                steps = -e.delta / (4 if sys.platform == "darwin" else 120)
+            return self._preview.scroll(steps, vertical=bool(e.state & 1))
+        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self._preview_canvas.bind(event, _preview_wheel)
+        try:
+            self._preview_canvas.bind("<MouseWheelHorizontal>", lambda e: self._preview.scroll(e.delta / 120))
+        except tk.TclError:
+            pass  # Older Tk versions expose horizontal motion through Shift+wheel.
 
         # 默认加载工作区第一个文件（已由上方 _set_workspace 设置 current_file_path）
         if self.current_file_path and self.current_file_path.exists():
@@ -1912,6 +2143,9 @@ class App:
             else:
                 self.text.insert(tk.END, SAMPLE_SCORE)
         self.text.edit_reset()
+        self.text.edit_modified(False)
+        self.text.mark_set(tk.INSERT, "1.0")
+        self.text.focus_set()
         def _find_handler(e):
             self._on_find()
             return "break"
@@ -1950,7 +2184,7 @@ class App:
             _edit_bind("<Command-z>", self._on_undo)
             _edit_bind("<Command-Shift-Z>", self._on_redo)
         self.root.after(100, self._do_highlights)
-        self.root.after(150, self._update_preview)
+        self._preview_timer = self.root.after(150, self._update_preview)
         self.root.after(200, self._update_duration_buttons_state)
         self.text.bind("<KeyPress>", self._on_key_press, add="+")
         self.text.bind("<KeyRelease>", self._on_key_release)
@@ -1960,8 +2194,6 @@ class App:
         self.text.bind("<Escape>", self._on_autocomplete_escape, add="+")
         self.text.bind("<ButtonRelease-1>", self._on_text_button_release)
         self.text.bind("<Button-1>", self._on_text_button_press, add="+")
-        self.text.bind("<Motion>", self._on_text_motion, add="+")
-        self.text.bind("<Leave>", self._on_text_leave, add="+")
         self.root.bind_all("<KeyPress>", self._on_command_key_press, add="+")
         self.root.bind_all("<KeyRelease>", self._on_command_key_release, add="+")
         self.text.bind("<Button-3>", self._on_text_context_menu)
@@ -1972,21 +2204,19 @@ class App:
         # 可折叠的错误/警告面板
         self._diag_expanded = False
         self._diag_frame = ttk.Frame(main)
-        self._diag_frame.pack(fill=tk.X, pady=(5, 0))
-        self._diag_header = ttk.Frame(self._diag_frame)
-        self._diag_header.pack(fill=tk.X)
+        self._diag_frame.pack(side=tk.BOTTOM, fill=tk.X, before=self._split)
         self._diag_toggle_btn = ttk.Button(
-            self._diag_header,
-            text=_("▶ 错误与警告 (0)"),
-            command=self._toggle_diagnostics,
+            self.status_frame, style="Quiet.TButton", cursor="hand2",
+            text=_("▶ 错误与警告 (0)"), command=self._toggle_diagnostics,
         )
-        self._diag_toggle_btn.pack(side=tk.LEFT)
+        self._diag_toggle_btn.pack(side=tk.RIGHT)
         self._diag_content_frame = ttk.Frame(self._diag_frame)
         # 初始折叠，不 pack content
         self._diag_list = tk.Listbox(
             self._diag_content_frame,
             height=4,
-            font=_mono_font(14),
+            font=theme.small, bg=studio.NAV, fg=studio.GOLD, bd=0, highlightthickness=0,
+            selectbackground=studio.ACTIVE, selectforeground=studio.TEXT,
             selectmode=tk.SINGLE,
         )
         self._diag_list.bind("<Button-1>", self._on_diag_select)
@@ -1994,55 +2224,68 @@ class App:
         self._diag_list.configure(yscrollcommand=diag_scroll.set)
         self._diag_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         diag_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        for i, c in enumerate(colors["bracket"]):
-            self.text.tag_configure(f"bracket{i}", background=c)
-        # 用背景色表示错误/警告，避免与下划线字符 _ 重叠
-        err_bg = "#ffcccc" if not self._dark_mode else "#5c2a2a"
-        warn_bg = "#fff3cd" if not self._dark_mode else "#4a4020"
-        self.text.tag_configure("diag_error", background=err_bg)
-        self.text.tag_configure("diag_warning", background=warn_bg)
-        self.text.tag_configure("comment", foreground="#2d5a2d" if not self._dark_mode else "#5a8a5a")
-        self.text.tag_configure("bar_current", background="#c8e6c9" if not self._dark_mode else "#2d4a2d")
-        self.text.tag_configure("bar_simultaneous", background="#e8f5e9" if not self._dark_mode else "#1e3a1e")
-        self.text.tag_configure("bar_clickable", underline=True, underlinefg="#2e7d32" if not self._dark_mode else "#81c784")
-        mono = _mono_font(12)
-        self._bar_line_font = tkfont.Font(self.text, family=mono[0], size=mono[1], weight="bold")
-        self.text.tag_configure("bar_line", font=self._bar_line_font)
+        for i, color in enumerate(BRACKET_COLORS_DARK):
+            self.text.tag_configure(f"bracket{i}", background=color)
+        for tag, color in (
+            ("bar_line", "#6789a7"), ("command", studio.LILAC), ("lyrics", studio.MINT),
+            ("voice", studio.GOLD), ("part", "#74baff"), ("comment", "#829ab4"),
+        ):
+            self.text.tag_configure(tag, foreground=color)
+        self.text.tag_configure("bar_current", background="#174d57")
+        self.text.tag_configure("bar_simultaneous", background="#1b3445")
+        self.text.tag_configure("bar_clickable", underline=True, underlinefg=studio.MINT)
+        self.text.tag_configure("diag_error", background="#622b43")
+        self.text.tag_configure("diag_warning", background="#534123")
         self._bar_check_enabled = True  # \no_bar_check 时可关闭
         self._highlight_timer = None
+        self._syntax_window = None
+        self._syntax_timer = None
+        self._diag_source = None
+        self._last_book = None
         self._diag_timer = None  # 诊断单独防抖，避免 validate() 在每次高亮时执行
+        self._diagnosing = False
         self._auto_save_timer = None
         self._autocomplete_popup: ChordAutocompletePopup | None = None
         self._autocomplete_timer = None
         self._command_held = False
         self._bar_mouse_pos: tuple[int, int] | None = None
-        self._preview_play_id = 0  # 用于区分被替换的预览，避免旧线程的 _on_play_finished 覆盖新预览状态
 
         self._update_diagnostics()
     
-    def _theme_colors(self) -> dict:
-        """根据系统主题返回颜色配置"""
-        if self._dark_mode:
-            return {
-                "text_bg": "#1e1e1e",
-                "text_fg": "#d4d4d4",
-                "hint_fg": "#808080",
-                "bracket": BRACKET_COLORS_DARK,
-            }
-        return {
-            "text_bg": "#ffffff",
-            "text_fg": "#000000",
-            "hint_fg": "gray",
-            "bracket": BRACKET_COLORS_LIGHT,
-        }
-    
+    def _change_zoom(self, step):
+        zoom = max(70, min(220, self._zoom + step)) if step else 100
+        if zoom != self._zoom:
+            self._zoom = zoom
+            self._editor_font.configure(size=-self.theme.px(17 * zoom / 100))
+            self._zoom_button.configure(text=f"{zoom}%")
+            self._redraw_line_numbers()
+            self._redraw_breakpoints()
+            self._schedule_preview()
+        return "break"
+
+    def _preview_resized(self, event):
+        if event.width > 1 and event.width != self._preview_width:
+            self._preview_width = event.width
+            px = self.theme.px
+            # Leave space for a four-digit bar counter and zoom at high DPI.
+            self._preview_heading.config(text="  " + _("带歌词简谱预览") if event.width >= px(820) else "")
+            if event.width < px(665):
+                self._meter.pack_forget()
+            elif not self._meter.winfo_manager():
+                self._meter.pack(side=tk.LEFT, padx=px(12))
+            self._preview.paint()
+
     def _load_sample(self, text: str):
+        if not self._finish_measure_edit(close=True):
+            return
         self.text.delete(1.0, tk.END)
         self.text.insert(tk.END, text)
         self.text.edit_reset()
     
     def _on_align(self, event=None, force_auto_wrap: bool = False):
         """⌘⇧F/Ctrl+Shift+F: 对齐小节号；勾选时行超宽则自动换新篇章。force_auto_wrap=True 时强制换行（用于导入生成）"""
+        if not self._finish_measure_edit(close=True):
+            return
         content = self.text.get(1.0, tk.END)
         lines = content.split("\n")
         # 按双换行分篇章，保留篇章间的非 & 行（如 \tonality{D}、空行等）
@@ -2308,63 +2551,81 @@ class App:
         self._clamp_breakpoints_to_line_count(len(new_content.splitlines()))
         return "break"
     
+    def _syntax_bounds(self):
+        """Extra lines keep short scrolls entirely within the colored region."""
+        last = int(self.text.index("end-1c").split(".")[0])
+        if last <= 64:
+            return 1, last
+        top = int(self.text.index("@0,0").split(".")[0])
+        bottom = int(self.text.index(f"@0,{self.text.winfo_height()}").split(".")[0])
+        return max(1, top - 10), min(last, bottom + 10)
+
+    def _syntax_scrolled(self):
+        if not hasattr(self, "_syntax_timer") or self._syntax_timer is not None:
+            return
+        first, last = self._syntax_bounds()
+        if self._syntax_window:
+            a, b = self._syntax_window
+            if a <= first + 6 and last - 6 <= b:
+                return
+
+        def repaint():
+            self._syntax_timer = None
+            self._highlight_brackets()
+            self._highlight_notation()
+            self.text.tag_raise("sel")
+
+        self._syntax_timer = self.text.after_idle(repaint)
+
     def _highlight_brackets(self):
-        """括号捕获组高亮：嵌套的 [xxx](...) 使用不同荧光色"""
-        for tag in self.text.tag_names():
-            if tag.startswith("bracket"):
-                self.text.tag_remove(tag, "1.0", tk.END)
-        content = self.text.get(1.0, tk.END)
-        spans: list[tuple[int, int]] = []
-        i = 0
-        while i < len(content):
-            if content[i] == "[":
-                depth, j = 0, i
-                while j < len(content):
-                    if content[j] == "[":
-                        depth += 1
-                    elif content[j] == "]":
-                        depth -= 1
-                        if depth == 0:
-                            break
-                    j += 1
-                if j < len(content):
-                    j += 1
-                    while j < len(content) and content[j] in " \t\n":
-                        j += 1
-                    if j < len(content) and content[j] == "(":
-                        depth, p = 0, j
-                        while p < len(content):
-                            if content[p] == "(":
-                                depth += 1
-                            elif content[p] == ")":
-                                depth -= 1
-                                if depth == 0:
-                                    spans.append((i, p + 1))
-                                    i = p
-                                    break
-                            p += 1
-            i += 1
-        # 计算每个 span 的嵌套层级（被多少外层包含）
-        colors = self._theme_colors()["bracket"]
-        for idx, (start, end) in enumerate(spans):
-            level = sum(1 for a, b in spans if a < start and end < b)
-            tag_idx = min(level, len(colors) - 1)
-            self.text.tag_add(f"bracket{tag_idx}", f"1.0+{start}c", f"1.0+{end}c")
-    
+        """A capture can span lines. Track its nesting, only color the visible slice."""
+        first, last = self._syntax_bounds()
+        start, end = f"{first}.0", f"{last}.end"
+        for n in range(len(BRACKET_COLORS_DARK)):
+            self.text.tag_remove(f"bracket{n}", start, end)
+        content = self.text.get("1.0", "end-1c")
+        lo = len(self.text.get("1.0", start))
+        hi = lo + len(self.text.get(start, end))
+        stack, depth = [], 0
+        for match in re.finditer(r"\[[^][\n]*\]\s*\(|[()]", content):
+            if match.start() >= hi and not depth:
+                break
+            if match[0].startswith("["):
+                stack.append((match.start(), depth))
+                depth += 1
+            elif match[0] == "(":
+                stack.append(None)
+            elif stack:
+                capture = stack.pop()
+                if capture is None:
+                    continue
+                depth -= 1
+                a, level = capture
+                a, b = max(a, lo) - lo, min(hi, match.end()) - lo
+                if a < b:
+                    tag = f"bracket{min(level, len(BRACKET_COLORS_DARK) - 1)}"
+                    self.text.tag_add(tag, f"{start}+{a}c", f"{start}+{b}c")
+
     def _redraw_line_numbers(self):
         """重绘左侧行号"""
         try:
             self._line_numbers.delete("all")
-            line_num_fg = "#606366" if not self._dark_mode else "#808080"
+            cursor = self.text.index(tk.INSERT).split(".")[0]
+            digits = len(self.text.index("end-1c").split(".")[0])
+            pad = self.theme.px(9)
+            x = max(self.theme.px(28), self._editor_font.measure("0" * digits) + pad)
+            if int(self._line_numbers["width"]) != x + pad:
+                self._line_numbers.configure(width=x + pad)
             i = self.text.index("@0,0")
             while True:
                 dline = self.text.dlineinfo(i)
                 if dline is None:
                     break
-                y = dline[1]
-                linenum = str(i).split(".")[0]
+                y = dline[1] + dline[4] - self._editor_font.metrics("ascent")
+                linenum = i.split(".")[0]
                 self._line_numbers.create_text(
-                    38, y, anchor="ne", text=linenum, fill=line_num_fg, font=_mono_font(12)
+                    x, y, anchor="ne", text=linenum, font=self._editor_font,
+                    fill=studio.MINT if linenum == cursor else "#768da7",
                 )
                 i = self.text.index(f"{i}+1line")
         except (tk.TclError, AttributeError):
@@ -2452,8 +2713,8 @@ class App:
             self._bp_tooltip_lbl = tk.Label(
                 self._bp_tooltip,
                 text="",
-                bg="#f0f4e8" if not self._dark_mode else "#3a4035",
-                fg="#333" if not self._dark_mode else "#ccc",
+                bg=studio.HOVER,
+                fg=studio.TEXT,
                 font=("", 10),
                 padx=8,
                 pady=4,
@@ -2519,6 +2780,12 @@ class App:
                 for m in re.finditer(r"\\lyrics\s*\{[^{}]*\}\s*\{[^{}]*\}\s*\{([^{}]+)\}", line, re.I):
                     if m.start(1) <= col <= m.end(1):
                         vid = m.group(1).strip()
+                        if vid.lower() == "teto":
+                            return (_("重音 Teto · 日语歌声（音色 → 重音 Teto）"), -1)
+                        if vid.lower() == "sv:teto":
+                            return (_("Synthesizer V · 重音 Teto（需单独安装声库）"), -1)
+                        if vid.lower() == "sv:gumi":
+                            return (_("Synthesizer V · GUMI（需单独安装声库）"), -1)
                         if vid.isdigit():
                             return (_("歌词音色 ID: {vid}").format(vid=vid), int(vid))
                 for m in re.finditer(r"\\tts\s*\{[^{}]*\}\s*\{[^{}]*\}\s*\{([^{}]+)\}", line, re.I):
@@ -2540,9 +2807,8 @@ class App:
         except tk.TclError:
             self._hide_text_tooltip()
             return
-        content = self.text.get(1.0, tk.END)
-        char_pos = len(self.text.get(1.0, idx))
-        parsed = self._parse_hover_token(content, char_pos)
+        line = self.text.get(f"{idx} linestart", f"{idx} lineend")
+        parsed = self._parse_hover_token(line, len(self.text.get(f"{idx} linestart", idx)))
         if parsed is None:
             self._hide_text_tooltip()
             return
@@ -2564,7 +2830,7 @@ class App:
             self._text_tooltip.attributes("-topmost", True)
             self._text_tooltip_frame = tk.Frame(
                 self._text_tooltip,
-                bg="#f0f4e8" if not self._dark_mode else "#3a4035",
+                bg=studio.HOVER,
                 relief=tk.SOLID,
                 borderwidth=1,
             )
@@ -2572,14 +2838,14 @@ class App:
             self._text_tooltip_lbl = tk.Label(
                 self._text_tooltip_frame,
                 text="",
-                bg="#f0f4e8" if not self._dark_mode else "#3a4035",
-                fg="#333" if not self._dark_mode else "#ccc",
+                bg=studio.HOVER,
+                fg=studio.TEXT,
                 font=("", 10),
                 padx=8,
                 pady=4,
             )
             self._text_tooltip_lbl.pack()
-            self._text_tooltip_img = tk.Label(self._text_tooltip_frame, image="", bg="#f0f4e8" if not self._dark_mode else "#3a4035")
+            self._text_tooltip_img = tk.Label(self._text_tooltip_frame, image="", bg=studio.HOVER)
         self._text_tooltip_img.pack_forget()
         self._text_tooltip_lbl.config(text=text)
         self._text_tooltip_lbl.pack()
@@ -2701,8 +2967,8 @@ class App:
         try:
             self._breakpoint_gutter.delete("all")
             bp_list = sorted(self._breakpoints)
-            color_a = "#c55" if not self._dark_mode else "#e66"
-            color_b = "#55c" if not self._dark_mode else "#66e"
+            color_a, color_b = studio.CORAL, "#72baff"
+            radius = self.theme.px(5)
             i = self.text.index("@0,0")
             while True:
                 dline = self.text.dlineinfo(i)
@@ -2713,8 +2979,10 @@ class App:
                 if line_no in self._breakpoints:
                     idx = bp_list.index(line_no)
                     color = color_a if idx == 0 else color_b
-                    cx, cy = 9, y + 8
-                    self._breakpoint_gutter.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, fill=color, outline=color)
+                    cx = self._breakpoint_gutter.winfo_width() // 2
+                    cy = y + dline[3] // 2
+                    self._breakpoint_gutter.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
+                                                        fill=color, outline=color)
                 i = self.text.index(f"{i}+1line")
         except (tk.TclError, AttributeError):
             pass
@@ -2782,21 +3050,21 @@ class App:
                     self._bar_mouse_pos = None
             except tk.TclError:
                 self._bar_mouse_pos = None
-            self._do_highlights()
+            self._highlight_bars()
 
     def _on_command_key_release(self, event=None):
         if event and getattr(event, "keysym", None) in self._COMMAND_KEYS:
             self._command_held = False
             self._bar_mouse_pos = None
             self.text.config(cursor="xterm")
-            self._do_highlights()
+            self.text.tag_remove("bar_clickable", "1.0", tk.END)
 
     def _on_text_leave(self, event=None):
         if self._command_held:
             self._command_held = False
         self._bar_mouse_pos = None
         self.text.config(cursor="xterm")
-        self._do_highlights()
+        self.text.tag_remove("bar_clickable", "1.0", tk.END)
 
     def _on_text_motion(self, event=None):
         # Command/Ctrl：macOS 可能用 Mod4(0x80000)、Mod2(0x10)、Mod3(0x10000)；Windows/Linux 用 Control(0x4)
@@ -2816,11 +3084,11 @@ class App:
         if self._command_held and event:
             self._bar_mouse_pos = (event.x, event.y)
             self.text.config(cursor="hand2")
-            self._schedule_highlights()
-        else:
+            self._schedule_cursor_highlight()
+        elif self._bar_mouse_pos is not None:
             self._bar_mouse_pos = None
             self.text.config(cursor="xterm")
-            self._schedule_highlights()  # 移除 bar_clickable 下划线
+            self.text.tag_remove("bar_clickable", "1.0", tk.END)
         # 非 Command 时执行 tooltip 逻辑
         if not self._command_held and event:
             self._on_text_motion_tooltip(event)
@@ -2838,11 +3106,28 @@ class App:
             cursor_pos = len(self.text.get("1.0", idx))
         except tk.TclError:
             return
-        content = self.text.get(1.0, tk.END)
+        content = self.text.get("1.0", "end-1c")
         current_ranges, _ = get_bar_ranges_at_cursor(content, cursor_pos)
         if not current_ranges:
             return
         bar_start, bar_end = current_ranges[0]
+        # Keep the full singer assignment, ties, tempo and stem fingerprint.
+        # Extracting the digits alone would silently replace a singer with piano.
+        current = self._preview.document
+        if not current or current.source != content:
+            try:
+                current = self._editor_book() if r"\import{" not in content else None
+            except (ValueError, ParseError) as error:
+                if r"\lyrics{" in content.lower():
+                    self.status_label.config(text=str(error))
+                    return "break"
+                current = None
+        if current:
+            for (si, pi, bi), span in current.ranges.items():
+                if span[0] == bar_start:
+                    self._preview_bar(MeasureAudition(current.score, (si, bi), pi))
+                    return "break"
+        # Partial or imported notation without a range may still have a playable bar.
         excerpt = extract_single_bar_for_preview(content, bar_start, bar_end)
         if not excerpt:
             return
@@ -2858,34 +3143,30 @@ class App:
         self._preview_bar(excerpt)
         return "break"
 
-    def _preview_bar(self, score_text: str):
-        """后台播放单小节预览。若正在预览其他小节，先停止再播当前。"""
+    def _audition_measure(self):
+        panel = self._measure_editor
+        if not panel or not panel.book.bars:
+            return
+        if self._listening is not None:
+            self._on_stop()
+            return
+        if panel.commit():
+            self._preview_bar(MeasureAudition(panel.book.score, panel.book.bars[panel.number - 1], None))
+
+    def _preview_bar(self, score_text: str | MeasureAudition):
+        """切换预览前等待上次播放完全停止。多次点击时只保留最新小节。"""
+        if self._exporting or self._quitting:
+            return
         if self.is_playing:
-            self.player.stop()
-        self.player.set_progress_callback(None)  # 预览不显示进度条
-        self.is_playing = True
-        self.btn_play.config(state=tk.DISABLED)
-        self.btn_play_segment.config(state=tk.DISABLED)
-        self.btn_stop.config(state=tk.NORMAL)
+            self._on_stop()
+            self._pending_preview = score_text
+            return
+        self._begin_audio()
+        self._listening = score_text
+        if self._measure_editor:
+            self._measure_editor.listen.config(text=_("停止试听"))
         self.status_label.config(text=_("预览小节..."))
-        self._preview_play_id += 1
-        play_id = self._preview_play_id
-
-        def run():
-            try:
-                self.player.play_score(score_text)
-            except Exception as e:
-                err_msg, err_type = str(e), type(e).__name__
-                from src.voice.voicevox_model_dialog import should_show_vvm_download_for_error, show_style_not_found_dialog
-                if should_show_vvm_download_for_error(err_msg, err_type):
-                    def _show_dl():
-                        show_style_not_found_dialog(self.root, for_sing=True, err_msg=err_msg)
-                    self.root.after(0, _show_dl)
-            finally:
-                self.root.after(0, lambda: self._on_preview_finished(play_id))
-
-        self.play_thread = threading.Thread(target=run, daemon=True)
-        self.play_thread.start()
+        self._start_playback(score_text, preview=True)
 
     def _on_text_button_release(self, event=None):
         """处理输入框内点击/释放，更新状态栏；拖放由 _on_global_drop_check 处理"""
@@ -2897,8 +3178,7 @@ class App:
 
     def _update_duration_buttons_state(self):
         """无选区时灰掉时值按钮"""
-        sel_start, sel_end, _ = self._get_selection_and_cursor()
-        has_selection = sel_start is not None and sel_end is not None
+        has_selection = bool(self.text.tag_ranges("sel"))
         state = tk.NORMAL if has_selection else tk.DISABLED
         self.btn_duration_divide.config(state=state)
         self.btn_duration_multiply.config(state=state)
@@ -2906,7 +3186,19 @@ class App:
     def _on_cursor_move(self, event=None):
         self._update_status_bar()
         self._update_duration_buttons_state()
-        self._schedule_highlights()
+        self._schedule_cursor_highlight()
+
+    def _schedule_cursor_highlight(self):
+        if getattr(self, "_cursor_timer", None) is not None:
+            return
+
+        def update():
+            self._cursor_timer = None
+            self._highlight_bars()
+            self._redraw_line_numbers()
+            self.text.tag_raise("sel")
+
+        self._cursor_timer = self.text.after(20, update)
 
     def _update_status_bar(self, score=None):
         """更新状态栏：行列号、总拍数、小节数"""
@@ -2933,13 +3225,65 @@ class App:
         self.status_bar.config(text=_("行: {line}  列: {col}  |  总拍: {beats_str}  小节: {bars_str}").format(line=line, col=col, beats_str=beats_str, bars_str=bars_str))
 
     def _update_diagnostics(self):
-        """根据当前文本更新诊断列表，并应用红/黄波浪线高亮"""
-        try:
-            content = self.text.get(1.0, tk.END)
-            score, diags = validate(content)
-        except Exception:
-            score, diags = None, []
+        """VOICEVOX 的首次连接可能很慢。后台只检查一份快照，完成后追上最新编辑。"""
+        if self._diagnosing or self._quitting:
+            return
+        content = self.text.get("1.0", tk.END)
+        self._diag_source = content
+        result = SimpleQueue()
+        base_dir = self.workspace_root or (self.current_file_path.parent if self.current_file_path else Path.cwd())
+
+        previous = self._preview.document
+        def check():
+            try:
+                if previous and len(content) >= 4000:
+                    score, diags = validate(content, previous=previous.score)
+                else:
+                    score, diags = validate(content)
+            except Exception:
+                score, diags = None, []
+            stem = None
+            if sys.platform == "win32" and ("sv:" in content.lower() or "\\import" in content):
+                from src.voice import synthv, synthv_project
+                try:
+                    if score and "\\import" not in content:
+                        from src.core.scheduler import schedule_segments
+                        from src.voice.lyrics_synth import collect_synthv_tracks
+                        tracks = collect_synthv_tracks(score, schedule_segments(score))
+                    else:
+                        tracks = synthv_project.score_tracks(content, str(base_dir))
+                    if tracks:
+                        stem = synthv._stem_file(tracks)
+                except Exception:
+                    pass  # Incomplete input still needs the diagnostics above.
+            result.put((score, diags, stem))
+
+        def apply_result():
+            if self._quitting:
+                return
+            try:
+                score, diags, stem = result.get_nowait()
+            except Empty:
+                self.root.after(50, apply_result)
+                return
+            self._diagnosing = False
+            if content != self.text.get("1.0", tk.END):
+                self._schedule_diagnostics()
+                return
+            self._score_stem = stem
+            self._show_diagnostics(score, diags)
+
+        self._diagnosing = True
+        threading.Thread(target=check, daemon=True, name="score-validation").start()
+        self.root.after(30, apply_result)
+
+    def _show_diagnostics(self, score, diags):
         self._cached_score = score
+        meter = ""
+        if score and score.parts:
+            settings = score.section_settings[0] if score.section_settings else score.settings
+            meter = f"{settings.bpm} BPM     {settings.beat_numerator}/{settings.beat_denominator}"
+        self._meter.configure(text=meter)
         self._diag_list.delete(0, tk.END)
         self._diag_data = diags
         voicevox_unreachable = any(
@@ -2968,6 +3312,8 @@ class App:
 
     def _on_diag_select(self, event=None):
         """点击诊断项时跳转到对应位置"""
+        if not self._finish_measure_edit(close=True):
+            return
         if not getattr(self, "_diag_data", None):
             return
         if event is not None and event.widget == self._diag_list:
@@ -2992,33 +3338,40 @@ class App:
                 self.text.mark_set(tk.INSERT, f"{d.line}.{d.column}")
             self.text.focus_set()
 
-    def _highlight_comments(self):
-        """// 单行注释显示为深绿色"""
-        self.text.tag_remove("comment", "1.0", tk.END)
-        content = self.text.get(1.0, tk.END)
-        for m in re.finditer(r"//[^\n]*", content):
-            start, end = m.span()
-            self.text.tag_add("comment", f"1.0+{start}c", f"1.0+{end}c")
-
-    def _highlight_bar_lines(self):
-        """小节号 | 和 ｜ 加粗显示"""
-        self.text.tag_remove("bar_line", "1.0", tk.END)
-        content = self.text.get(1.0, tk.END)
-        for i, c in enumerate(content):
-            if c in "|｜":
-                self.text.tag_add("bar_line", f"1.0+{i}c", f"1.0+{i+1}c")
+    def _highlight_notation(self):
+        """Use local line indices. Walking from 1.0 for every token is quadratic on a full score."""
+        first, last = self._syntax_bounds()
+        self._syntax_window = first, last
+        lo, hi = f"{first}.0", f"{last}.end"
+        content = self.text.get(lo, hi)
+        tokens = {
+            "command": r"\\[a-zA-Z_]+",
+            "lyrics": r"\\lyrics\{([^{}\n]+)",
+            "voice": r"\{((?:sv:)?(?:teto|gumi))\}",
+            "part": r"^\s*(&)|(\[[^\]\n]+\])",
+            "bar_line": r"[|｜]",
+            "comment": r"//[^\n]*",
+        }
+        lines = content.split("\n")
+        for tag, pattern in tokens.items():
+            self.text.tag_remove(tag, lo, hi)
+            indices = []
+            regex = re.compile(pattern, re.IGNORECASE)
+            for number, line in enumerate(lines, first):
+                for m in regex.finditer(line):
+                    start, end = m.span(m.lastindex or 0)
+                    indices.extend((f"{number}.0+{start}c", f"{number}.0+{end}c"))
+            if indices:
+                self.text.tag_add(tag, *indices)
 
     def _highlight_bars(self):
-        """光标在小节中时：浅色高亮当前小节，更浅色高亮所有同时演奏的小节。播放时用 _playback_bar_pos"""
+        """文字只跟随用户编辑或点击谱面，播放位置单独画在下方。"""
         self.text.tag_remove("bar_current", "1.0", tk.END)
         self.text.tag_remove("bar_simultaneous", "1.0", tk.END)
         self.text.tag_remove("bar_clickable", "1.0", tk.END)
         try:
-            if self.is_playing and self._playback_bar_pos is not None:
-                cursor_pos = self._playback_bar_pos
-            else:
-                insert_idx = self.text.index("insert")
-                cursor_pos = len(self.text.get("1.0", insert_idx))
+            insert_idx = self.text.index("insert")
+            cursor_pos = len(self.text.get("1.0", insert_idx))
         except tk.TclError:
             return
         content = self.text.get(1.0, tk.END)
@@ -3080,10 +3433,10 @@ class App:
     def _do_highlights(self):
         """执行括号高亮、注释高亮、小节号加粗、小节高亮、行号、断点；诊断单独防抖"""
         self._highlight_brackets()
-        self._highlight_comments()
-        self._highlight_bar_lines()
+        self._highlight_notation()
         self._highlight_bars()
-        self._schedule_diagnostics()
+        if self.text.get("1.0", tk.END) != self._diag_source:
+            self._schedule_diagnostics()
         self._redraw_line_numbers()
         self._redraw_breakpoints()
         self.text.tag_raise("sel")  # 选区显示在高亮之上
@@ -3203,8 +3556,12 @@ class App:
         return "break"
 
     def _on_key_release(self, event=None):
+        if event and (event.keysym in self._UNDO_MODIFIER_KEYS or
+                      event.keysym in ("Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next", "Escape")):
+            self._on_cursor_move(event)
+            return
         self._schedule_highlights()
-        self.root.after(50, self._update_status_bar)
+        self._update_status_bar()
         self._update_duration_buttons_state()
         self._schedule_auto_save()
         self._schedule_preview()
@@ -3230,16 +3587,9 @@ class App:
 
         # 查找光标前最近的 \ 或 [
         trigger_char = None
-        trigger_pos = -1
-        for i in range(len(before) - 1, -1, -1):
-            if before[i] == "\\":
-                trigger_char = "\\"
-                trigger_pos = i
-                break
-            if before[i] == "[":
-                trigger_char = "["
-                trigger_pos = i
-                break
+        trigger_pos = max(before.rfind("\\"), before.rfind("["))
+        if trigger_pos >= 0:
+            trigger_char = before[trigger_pos]
 
         if trigger_char is not None and trigger_pos >= 0:
             # 已有 \ 或 [ 触发，使用原有补全（仅当与光标同「行内」时，否则尝试和弦补全）
@@ -3432,54 +3782,400 @@ class App:
         if self.current_file_path:
             self._save_to(self.current_file_path, silent=True)
 
-    def _schedule_preview(self):
-        """延迟更新预览，避免输入时频繁渲染；大谱子延长防抖"""
+    def _editor_book(self):
+        source = self.text.get("1.0", "end-1c")
+        if self._last_book and self._last_book.source == source:
+            return self._last_book
+        current = self._preview.document
+        if current and current.source == source:
+            book = BarBook(source, current.score, ranges=current.ranges, lanes=current.notation.lanes)
+        else:
+            book = BarBook(source, parse(source, previous=current.score if current else None))
+        self._last_book = book
+        return book
+
+    def _open_lyrics(self, part=None):
+        if self._lyric_editor and self._lyric_editor.winfo_exists():
+            self._lyric_editor.lift()
+            return
+        if not self._finish_measure_edit():
+            return
+        panel = self._measure_editor
+        ref = None
+        try:
+            if panel:
+                book, number = panel.book, panel.number
+                if part is None:
+                    part = panel.part
+            else:
+                book = self._editor_book()
+                position = len(self.text.get("1.0", "insert"))
+                number, part = book.at(position)
+                ref = next((key for key, match in book.commands.items()
+                            if match.start() <= position < match.end()), None)
+            if not book.bars:
+                self.status_label.config(text=_("请先输入旋律或在小节编辑中新增音轨。"))
+                return
+        except (ValueError, ParseError) as error:
+            self.status_label.config(text=str(error))
+            return
+
+        def publish(updated, selected_bar, selected_part):
+            self._write_measure(book, updated)
+            if panel:
+                panel.book = updated
+                panel.show(selected_bar, selected_part, discard=True, focus=True)
+            else:
+                self._locate_measure(updated, selected_bar, selected_part)
+                self.text.see("insert")
+                self.text.focus_set()
+
+        self._lyric_editor = LyricEditor(
+            self.root, self.theme, book, number, part, publish, ref=ref,
+            audition_player=lambda: None if self.is_playing else self.player.for_audition(),
+        )
+
+    def _new_measure_editor(self, book=None):
+        return MeasureEditor(
+            self._source_frame, self.theme, book, publish=self._write_measure, navigate=self._locate_measure,
+            align=self._open_lyrics, toggle_visibility=self._toggle_preview_track, audition=self._audition_measure,
+        )
+
+    def _prepare_measure_rows(self):
+        """Amortize the first native layout of a large score over quiet UI cycles."""
+        self._prepare_rows_timer = None
+        doc = self._preview.document
+        if (self._quitting or self._measure_editor or self.is_playing or self._listening is not None
+                or self._preview_timer or self._preview_job or self._highlight_timer
+                or not doc or doc.part_count < 4 or r"\import{" in doc.source
+                or (self._lyric_editor and self._lyric_editor.winfo_exists())
+                or doc.source != self.text.get("1.0", "end-1c")):
+            return
+        # Yield to scrolling, dragging and keyboard navigation, which do not
+        # queue a new score layout. Tk returns -1 on unsupported displays.
+        try:
+            idle = int(self.root.tk.call("tk", "inactive", "-displayof", self.root))
+        except tk.TclError:
+            return
+        if 0 <= idle < 450:
+            self._prepare_rows_timer = self.root.after(550, self._prepare_measure_rows)
+            return
+        panel = self._inactive_measure_editor
+        try:
+            book = self._editor_book()
+            if not book.bars:
+                return
+            if panel is None:
+                panel = self._inactive_measure_editor = self._new_measure_editor()
+                panel.body.itemconfigure(panel.window_id, width=self._source_frame.winfo_width())
+            else:
+                number, _part = book.at(len(self.text.get("1.0", "insert")))
+                if not panel.prepare_row(book, number):
+                    return
+        except (ParseError, ValueError):
+            return
+        self._prepare_rows_timer = self.root.after(85, self._prepare_measure_rows)
+
+    def _toggle_measure_editor(self):
+        if self._prepare_rows_timer:
+            self.root.after_cancel(self._prepare_rows_timer)
+            self._prepare_rows_timer = None
+        if self._measure_editor:
+            self._finish_measure_edit(close=True)
+            return
+        try:
+            book = self._editor_book()
+        except (ValueError, ParseError) as error:
+            self.status_label.config(text=str(error))
+            return
+        position = len(self.text.get("1.0", "insert"))
+        number, part = book.at(position)
+        panel = self._inactive_measure_editor or self._new_measure_editor(book)
+        self._inactive_measure_editor = None
+        self._measure_editor = panel
+        panel.book = book
+        panel.show(number, part, discard=True)
+        panel.listen.config(text=_("停止试听") if self._listening is not None else _("试听合奏"))
+        panel.place(x=0, y=0, relwidth=1, relheight=1)
+        panel.lift()
+        self._mode_button.config(text=_("文本编辑"))
+        if book.bars:
+            panel.rows[panel.part].entry.focus_set()
+        else:
+            panel.add_part.focus_set()
+
+    def _finish_measure_edit(self, *, close=False):
+        panel = getattr(self, "_measure_editor", None)
+        if not panel:
+            return True
+        if not panel.commit():
+            return False
+        if close:
+            # Keep one native widget pool. Re-opening always reloads a fresh
+            # snapshot and never commits values from the hidden pane.
+            panel.hide()
+            self._inactive_measure_editor = panel
+            self._measure_editor = None
+            self._mode_button.config(text=_("小节编辑"))
+            self.text.focus_set()
+            self.text.see("insert")
+            self._update_status_bar()
+            self._schedule_highlights()
+        return True
+
+    def _write_measure(self, old, new):
+        if old.source != self.text.get("1.0", "end-1c"):
+            raise ValueError(_("文本已经改变，请还原后重新打开小节编辑。"))
+        if old.source == new.source:
+            return
+        # One undo step per completed cell, including its associated lyrics.
+        self._undo_separator()
+        self.text.replace("1.0", "end-1c", new.source)
+        self._last_book = new
+        self._undo_separator()
+        self._schedule_auto_save()
+        self._schedule_preview(delay=30)
+        self._schedule_highlights()
+
+    def _locate_measure(self, book, number, part):
+        si, bi = book.bars[number - 1]
+        span = book.ranges.get((si, part, bi))
+        if span:
+            self.text.mark_set("insert", f"1.0+{span[0]}c")
+            self._update_status_bar()
+        view = self._preview
+        if view.document and view.document.source == book.source and number <= len(view.document.layout.bars):
+            view.select(view.document.layout.bars[number - 1], part, reveal=not self.is_playing)
+
+    @property
+    def _preview_photo(self):
+        """First visible tile, also useful for widget-level smoke tests."""
+        return next((photo for _, photo in self._preview.tiles.values()), None)
+
+    def _schedule_preview(self, *, delay=None):
         if self._preview_timer:
             self.root.after_cancel(self._preview_timer)
-        try:
-            line_count = int(self.text.index("end-1c").split(".")[0])
-        except (tk.TclError, ValueError):
-            line_count = 0
-        delay = 800 if line_count > 120 else (500 if line_count > 50 else 400)
-        self._preview_timer = self.root.after(delay, self._update_preview)
+        self._preview_timer = self.root.after(260 if delay is None else delay, self._update_preview)
 
     def _update_preview(self):
-        """实时渲染带歌词简谱预览"""
-        self._preview_timer = None
-        try:
-            from PIL import ImageTk
-        except ImportError:
+        """Lay out long scores off the Tk thread. Coalesce edits and discard stale results."""
+        if self._preview_timer:
+            self.root.after_cancel(self._preview_timer)
+            self._preview_timer = None
+        source = self.text.get("1.0", "end-1c")
+        if not source.strip():
+            self._preview_request = self._preview_key = None
+            self._preview.reset()
+            self._update_track_count(0, ())
             return
-        content = self.text.get(1.0, tk.END)
-        if not content.strip():
-            self._preview_canvas.delete("all")
+        base_dir = self.workspace_root or (self.current_file_path.parent if self.current_file_path else Path.cwd())
+        # Continuous systems do not depend on the width of the window.
+        request = (source, base_dir, self.theme.px(18 * self._zoom / 100), 0)
+        self._preview_request = request
+        if self._preview.document and request == self._preview_key:
+            self._preview.paint()
             return
-        base_dir = (
-            self.workspace_root
-            if self.workspace_root and self.workspace_root.is_dir()
-            else (self.current_file_path.parent if self.current_file_path else Path.cwd())
-        )
-        try:
-            content = expand_imports(content, base_dir)
-        except Exception:
-            pass
-        try:
-            score = parse(content)
-        except Exception:
+        if self._preview_job is not None:
             return
-        try:
-            pil_img = render_to_pil(score, layout="vertical", font_size=18)
-        except Exception:
+
+        previous = self._preview.document
+        book = self._measure_editor.book if self._measure_editor else self._last_book
+
+        def build():
+            try:
+                return PreviewDocument.build(*request, previous=previous, book=book)
+            except (FileNotFoundError, OSError, ValueError, ParseError):
+                return None  # incomplete notation while typing
+
+        def install(document):
+            if self._quitting:
+                return
+            if request != self._preview_request:
+                self._update_preview()
+                return
+            if source != self.text.get("1.0", "end-1c"):
+                self._schedule_preview()
+                return
+            if document is None:
+                self._preview_count.set(_("等待修正"))
+                return
+            self._preview_key = request
+            self._preview.show(document)
+            self._update_track_count(document.part_count, document.hidden)
+            panel = self._measure_editor
+            if panel and panel.book.bars:
+                self._locate_measure(panel.book, panel.number, panel.part)
+            elif not panel and document.part_count >= 4:
+                cached = self._inactive_measure_editor
+                if not cached or len(cached.rows) < min(MeasureEditor.PREPARE_LIMIT, document.part_count):
+                    if self._prepare_rows_timer:
+                        self.root.after_cancel(self._prepare_rows_timer)
+                    self._prepare_rows_timer = self.root.after(1200, self._prepare_measure_rows)
+
+        if len(source) < 4000 and r"\import{" not in source:
+            install(build())
             return
-        w, h = pil_img.size
-        photo = ImageTk.PhotoImage(pil_img)
-        self._preview_photo = photo
-        self._preview_canvas.delete("all")
-        self._preview_canvas.config(scrollregion=(0, 0, w, h))
-        self._preview_canvas.create_image(0, 0, anchor=tk.NW, image=photo)
-    
+
+        result = SimpleQueue()
+
+        def worker():
+            try:
+                result.put(build())
+            except Exception:
+                result.put(None)
+
+        def poll():
+            if self._quitting:
+                return
+            try:
+                document = result.get_nowait()
+            except Empty:
+                self.root.after(25, poll)
+                return
+            self._preview_job = None
+            install(document)
+
+        self._preview_job = threading.Thread(target=worker, name="score-layout", daemon=True)
+        self._preview_job.start()
+        self.root.after(25, poll)
+
+    def _update_track_count(self, count, hidden):
+        shown = sum(pi not in hidden for pi in range(count))
+        label = _("音轨") + (f" {shown}/{count} ▾" if count else "")
+        self._tracks_button.configure(text=label, state=tk.NORMAL if count else tk.DISABLED)
+        if count and not shown:
+            self._restore_tracks.place(relx=.5, rely=.5, anchor=tk.CENTER)
+        else:
+            self._restore_tracks.place_forget()
+
+    def _show_drum_legend(self, part=None):
+        if self._drum_legend and self._drum_legend.winfo_exists():
+            self._drum_legend.destroy()
+        document = self._preview.document
+        keys = document.notation.drum_keys if document else {}
+        notes = {m for pi, midis in keys.items() if part is None or pi == part for m in midis}
+        self._drum_legend = DrumLegend(self.root, self.theme, notes, self._audition_drum)
+
+    def _audition_drum(self, token):
+        if self._exporting or self._quitting or (self.is_playing and self._listening is None):
+            return False
+        # One isolated hit with enough time for the cymbal tail. Rapid clicks
+        # use the same cancellable preview queue as the measure editor.
+        score = parse("\\bpm{180}\n& [drums]|" + token + "---|")
+        self._preview_bar(MeasureAudition(score, (0, 0), 0))
+        return True
+
+    def _open_preview_tracks(self):
+        if not self._finish_measure_edit():
+            return
+        source = self.text.get("1.0", "end-1c")
+        document = self._preview.document
+        if self._measure_editor:
+            score = self._measure_editor.book.score
+        elif document and visibility_mapping(document.source, source) is not None:
+            score = document.score
+        else:
+            self._update_preview()
+            if not self._preview.document or self._preview.document.source != source:
+                return
+            score = self._preview.document.score
+        self._tracks_menu.fill(score, source)
+        button = self._tracks_button
+        self._tracks_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def _toggle_preview_track(self, part):
+        hidden = hidden_tracks(self.text.get("1.0", "end-1c"))
+        self._set_preview_hidden(hidden ^ {part})
+
+    @contextmanager
+    def _keep_preview_position(self):
+        """Anchor actual text lines, including their partial scroll, through a visibility edit."""
+        text = self.text
+        before = text.get("1.0", "end-1c")
+        x, y = text.xview()[0], text.yview()[0]
+        marks = {"_view_top": "@0,0 linestart", "_view_caret": "insert"}
+        selection = text.tag_ranges("sel")
+        if selection:
+            marks.update(_view_first=selection[0], _view_last=selection[1])
+        breaks = {f"_view_bp{n}": f"{n}.0" for n in self._breakpoints}
+        marks.update(breaks)
+        for name, pos in marks.items():
+            text.mark_set(name, pos)
+        top = text.dlineinfo("_view_top")
+        try:
+            yield
+            after = text.get("1.0", "end-1c")
+            if before == after or visibility_mapping(before, after) is None:
+                return
+            text.mark_set("insert", "_view_caret")
+            if selection:
+                text.tag_remove("sel", "1.0", tk.END)
+                text.tag_add("sel", "_view_first", "_view_last")
+            if top and y:
+                text.yview("_view_top")
+                line = text.dlineinfo("_view_top")
+                if line:
+                    text.yview_scroll(line[1] - top[1], "pixels")
+            elif not y:
+                text.yview_moveto(0)
+            text.xview_moveto(x)
+            moved = {int(text.index(name).split(".")[0]) for name in breaks}
+            if moved != self._breakpoints:
+                self._breakpoints = moved
+                self._save_breakpoints()
+            self._schedule_highlights()
+        finally:
+            text.mark_unset(*marks)
+
+    def _set_preview_hidden(self, hidden):
+        if not self._finish_measure_edit():
+            return
+        source = self.text.get("1.0", "end-1c")
+        edits = visibility_edits(source, hidden)
+        if not edits:
+            return
+        # Touch only the directive lines, preserving the selection and text scroll.
+        self._undo_separator()
+        with self._keep_preview_position():
+            for start, end, line in edits:
+                self.text.replace(f"1.0+{start}c", f"1.0+{end}c", line)
+        self._undo_separator()
+        panel = self._measure_editor
+        if panel:
+            panel.book = panel.book.with_visibility(self.text.get("1.0", "end-1c"))
+            for row in panel.rows.values():
+                row.update_eye()
+        if self._preview.document:
+            self._update_track_count(self._preview.document.part_count, hidden)
+        self._schedule_auto_save()
+        self._schedule_preview(delay=10)
+
+    def _resume_follow(self):
+        if self._follow_score.get() and self._preview.current:
+            coords = self._preview_canvas.coords("needle")
+            if coords:
+                self._preview.reveal(self._preview.current, coords[0])
+
+    def _jump_from_preview(self, document, bar, part, span):
+        """Only an explicit click in the music is allowed to move the insertion mark."""
+        if document.source != self.text.get("1.0", "end-1c"):
+            self._schedule_preview(delay=1)
+            return False
+        if self._measure_editor:
+            return self._measure_editor.show(bar.number, part, reveal=False)
+        start, end = span
+        self.text.tag_remove("sel", "1.0", tk.END)
+        self.text.mark_set("insert", f"1.0+{start}c")
+        self.text.see("insert")
+        self.text.focus_set()
+        self._highlight_bars()
+        self._update_status_bar()
+        return True
+
     def _on_play_segment(self):
         """从 A 断点播放到 B 断点"""
+        if not self._finish_measure_edit():
+            return
         if self.is_playing:
             return
         bp_list = sorted(self._breakpoints)
@@ -3496,7 +4192,10 @@ class App:
             if setting_pat.search(ln)
         ]
         segment_lines = lines[start_line - 1 : end_line - 1]
-        excerpt = "\n".join(header_lines + [""] + segment_lines) if header_lines else "\n".join(segment_lines)
+        header = "\n".join(header_lines) + "\n\n" if header_lines else ""
+        source = header + "\n".join(segment_lines)
+        offset = sum(len(line) + 1 for line in lines[:start_line - 1]) - len(header)
+        excerpt = source
         if not excerpt.strip():
             messagebox.showinfo("断点区间", "区间内无内容")
             return
@@ -3511,92 +4210,15 @@ class App:
             import traceback
             show_error_detail(self.root, "导入错误", str(e), traceback.format_exc())
             return
-        self._playback_content = excerpt
-        self._playback_timeline = build_playback_timeline(excerpt)
-        self.is_playing = True
-        self.btn_play.config(state=tk.DISABLED)
-        self.btn_play_segment.config(state=tk.DISABLED)
-        self.btn_stop.config(state=tk.NORMAL)
-        self.progress_var.set(0)
-        self.status_label.config(text=_("播放 A-B 区间..."))
-        self._playback_progress_ui_switched = False
-
-        self._progress_win = ProgressWindow(self.root, title="生成进度", status_frame=self.status_frame)
-        self._progress_show_after_id = None
-
-        def progress_cb(current: float, total: float, phase: str = "playing", status: str | None = None):
-            if total > 0:
-                pct = current / total * 100
-            else:
-                pct = 0
-            if phase == "generating":
-                self.root.after(0, lambda: self.progress_var.set(pct))
-                s = status if status else f"生成中 {int(current)}/{int(total)} 段"
-                def _schedule_or_update(st=s, p=pct):
-                    self._last_gen_status = st
-                    self._last_gen_pct = p
-                    pw = getattr(self, "_progress_win", None)
-                    if pw and pw.win and pw.win.winfo_exists():
-                        pw.update(st, p)
-                        self.root.update_idletasks()
-                    elif getattr(self, "_progress_show_after_id", None) is None:
-                        def _delayed_show():
-                            self._progress_show_after_id = None
-                            pw = getattr(self, "_progress_win", None)
-                            if pw:
-                                pw.show()
-                                pw.update(getattr(self, "_last_gen_status", ""), getattr(self, "_last_gen_pct", 0))
-                                self.root.update_idletasks()
-                        self._progress_show_after_id = self.root.after(0, _delayed_show)
-                self.root.after(0, _schedule_or_update)
-            else:
-                # 播放阶段：只更新共享变量，由主线程轮询更新 UI，避免每 50ms 大量 after 导致卡顿
-                self._playback_elapsed = current
-                self._playback_total = total
-                if not self._playback_progress_ui_switched:
-                    self._playback_progress_ui_switched = True
-                    def _close_progress():
-                        aid = getattr(self, "_progress_show_after_id", None)
-                        if aid is not None:
-                            try:
-                                self.root.after_cancel(aid)
-                            except tk.TclError:
-                                pass
-                            self._progress_show_after_id = None
-                        pw = getattr(self, "_progress_win", None)
-                        if pw:
-                            pw.close()
-                            self._progress_win = None
-                        self._ensure_status_progress()
-                        self._start_playback_progress_poll()
-                    self.root.after(0, _close_progress)
-
-        self.player.set_progress_callback(progress_cb)
-
-        def run():
-            try:
-                self.player.play_score(excerpt)
-            except Exception as e:
-                import traceback
-                err_msg, tb, err_type = str(e), traceback.format_exc(), type(e).__name__
-                from src.voice.voicevox_model_dialog import should_show_vvm_download_for_error, show_style_not_found_dialog
-                if should_show_vvm_download_for_error(err_msg, err_type):
-                    def _show_dl():
-                        show_style_not_found_dialog(self.root, for_sing=True, err_msg=err_msg)
-                    self.root.after(0, _show_dl)
-                else:
-                    self.root.after(0, lambda: show_error_detail(self.root, "播放错误", err_msg, tb))
-            finally:
-                self.root.after(0, self._on_play_finished)
-
-        self.play_thread = threading.Thread(target=run, daemon=True)
-        self.play_thread.start()
+        self._play_with_progress(excerpt, _("播放 A-B 区间..."), source=source, offset=offset)
 
     def _on_play(self):
+        if not self._finish_measure_edit():
+            return
         if self.is_playing:
             return
-        score = self.text.get(1.0, tk.END)
-        if not score.strip():
+        source = self.text.get(1.0, tk.END)
+        if not source.strip():
             messagebox.showwarning("提示", "请输入简谱内容")
             return
         base_dir = (
@@ -3605,91 +4227,125 @@ class App:
             else (self.current_file_path.parent if self.current_file_path else Path.cwd())
         )
         try:
-            score = expand_imports(score, base_dir)
+            score = expand_imports(source, base_dir)
         except (FileNotFoundError, ValueError, OSError) as e:
             import traceback
             show_error_detail(self.root, "导入错误", str(e), traceback.format_exc())
             return
 
-        self._playback_content = score
-        self._playback_timeline = build_playback_timeline(score)
+        self._play_with_progress(score, _("播放中..."), source=source)
+
+    def _begin_audio(self, *, exporting: bool = False):
+        """同一个 Player 同时只服务于一个播放、试听或导出任务。"""
+        self.player.prepare_playback()
         self.is_playing = True
+        self._exporting = exporting
+        self._stopping = False
         self.btn_play.config(state=tk.DISABLED)
+        self.btn_play_segment.config(state=tk.DISABLED)
         self.btn_stop.config(state=tk.NORMAL)
+        if hasattr(self, "_mix_slider"):
+            self._mix_slider.state(["disabled"])
+        self._audio_export_menu.entryconfig(self._audio_export_index, state=tk.DISABLED)
         self.progress_var.set(0)
-        self.status_label.config(text=_("播放中..."))
-        self._playback_progress_ui_switched = False
 
-        self._progress_win = ProgressWindow(self.root, title="生成进度", status_frame=self.status_frame)
-        self._progress_show_after_id = None
+    def _play_with_progress(self, score: str, label: str, *, source: str | None = None, offset: int = 0):
+        self._playback_content = source if source is not None else score
+        self._playback_document = self.text.get("1.0", "end-1c")
+        self._playback_offset = offset
+        self._playback_timeline = None
+        self._begin_audio()
+        self.status_label.config(text=label)
+        pw = self._progress_win = ProgressWindow(
+            self.root, title="生成进度", status_frame=self.status_frame, on_stop=self._on_stop,
+        )
 
-        def progress_cb(current: float, total: float, phase: str = "playing", status: str | None = None):
-            if total > 0:
-                pct = current / total * 100
-            else:
-                pct = 0
+        def generating(status, percent):
+            if self._stopping or pw is not self._progress_win:
+                return
+            self.progress_var.set(percent)
+            pw.update(status, percent)
+            if not pw.win:
+                pw.show()
+
+        def playing(timeline):
+            if self._stopping or pw is not self._progress_win:
+                return
+            pw.close()
+            self._progress_win = None
+            self._playback_timeline = timeline
+            self._ensure_status_progress()
+            self._start_playback_progress_poll()
+
+        # Only reuse an exact snapshot. Imported files may have changed on disk.
+        document = self._preview.document
+        parsed = None
+        if (document and r"\import{" not in document.source
+                and document.source.rstrip("\n") == score.rstrip("\n")):
+            parsed = document.score
+        self._start_playback(score, source=source, parsed=parsed, generating=generating, playing=playing)
+
+    def _start_playback(self, score: str | MeasureAudition, *, preview: bool = False, parsed=None, source=None,
+                        generating=None, playing=None):
+        events = SimpleQueue()
+        timeline = None
+        started = False
+
+        def on_timing(snapshot, segments, timing):
+            # Build the follow line on the mixing thread before the audio device starts.
+            nonlocal timeline
+            timeline = build_playback_timeline(score, timing, source=source, parsed=snapshot, segments=segments)
+
+        def progress(current, total, phase="playing", status=None):
+            nonlocal started
             if phase == "generating":
-                self.root.after(0, lambda: self.progress_var.set(pct))
-                s = status if status else f"生成中 {int(current)}/{int(total)} 段"
-                def _schedule_or_update(st=s, p=pct):
-                    self._last_gen_status = st
-                    self._last_gen_pct = p
-                    pw = getattr(self, "_progress_win", None)
-                    if pw and pw.win and pw.win.winfo_exists():
-                        pw.update(st, p)
-                        self.root.update_idletasks()
-                    elif getattr(self, "_progress_show_after_id", None) is None:
-                        def _delayed_show():
-                            self._progress_show_after_id = None
-                            pw = getattr(self, "_progress_win", None)
-                            if pw:
-                                pw.show()
-                                pw.update(getattr(self, "_last_gen_status", ""), getattr(self, "_last_gen_pct", 0))
-                                self.root.update_idletasks()
-                        self._progress_show_after_id = self.root.after(0, _delayed_show)
-                self.root.after(0, _schedule_or_update)
-            else:
-                # 播放阶段：只更新共享变量，由主线程轮询更新 UI，避免每 50ms 大量 after 导致卡顿
-                self._playback_elapsed = current
-                self._playback_total = total
-                if not self._playback_progress_ui_switched:
-                    self._playback_progress_ui_switched = True
-                    def _close_progress():
-                        aid = getattr(self, "_progress_show_after_id", None)
-                        if aid is not None:
-                            try:
-                                self.root.after_cancel(aid)
-                            except tk.TclError:
-                                pass
-                            self._progress_show_after_id = None
-                        pw = getattr(self, "_progress_win", None)
-                        if pw:
-                            pw.close()
-                            self._progress_win = None
-                        self._ensure_status_progress()
-                        self._start_playback_progress_poll()
-                    self.root.after(0, _close_progress)
+                percent = current / total * 100 if total else 0
+                events.put((generating, (status or f"生成中 {int(current)}/{int(total)} 段", percent)))
+                return
+            self._playback_elapsed, self._playback_total = current, total
+            if not started:
+                started = True
+                events.put((playing, (timeline,)))
 
-        self.player.set_progress_callback(progress_cb)
+        player = self.player
+        player.set_progress_callback(None if preview else progress)
 
         def run():
+            error = tb = None
             try:
-                self.player.play_score(score)
+                if isinstance(score, MeasureAudition):
+                    score.play(player)
+                else:
+                    player.play_score(score, parsed=parsed, on_timing=None if preview else on_timing)
             except Exception as e:
                 import traceback
-                err_msg, tb, err_type = str(e), traceback.format_exc(), type(e).__name__
-                from src.voice.voicevox_model_dialog import should_show_vvm_download_for_error, show_style_not_found_dialog
-                if should_show_vvm_download_for_error(err_msg, err_type):
-                    def _show_dl():
-                        show_style_not_found_dialog(self.root, for_sing=True, err_msg=err_msg)
-                    self.root.after(0, _show_dl)
-                else:
-                    self.root.after(0, lambda: show_error_detail(self.root, "播放错误", err_msg, tb))
-            finally:
-                self.root.after(0, self._on_play_finished)
+                error, tb = e, traceback.format_exc()
+            events.put((None, (error, tb, preview)))
 
-        self.play_thread = threading.Thread(target=run, daemon=True)
+        def poll():
+            # A cached song can emit hundreds of progress updates at once.
+            # Only the latest generation status needs to be painted.
+            pending = None
+            while True:
+                try:
+                    callback, args = events.get_nowait()
+                except Empty:
+                    if pending:
+                        generating(*pending)
+                    self.root.after(24 if started else 35, poll)
+                    return
+                if callback is None:
+                    self._on_play_finished(*args)
+                    return
+                if callback is generating:
+                    pending = args
+                else:
+                    pending = None
+                    callback(*args)
+
+        self.play_thread = threading.Thread(target=run, daemon=True, name="score-playback")
         self.play_thread.start()
+        self.root.after(15, poll)
 
     def _ensure_status_progress(self) -> None:
         """在状态栏显示嵌入的进度条（播放阶段）"""
@@ -3699,7 +4355,7 @@ class App:
         self._status_progress_frame = ttk.Frame(self.status_frame)
         self._status_progress_frame.pack(side=tk.RIGHT, padx=(0, 15))
         ttk.Label(self._status_progress_frame, textvariable=self._progress_status_var, font=("", 9)).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Progressbar(self._status_progress_frame, variable=self.progress_var, maximum=100, length=120).pack(side=tk.LEFT)
+        ttk.Progressbar(self._status_progress_frame, variable=self.progress_var, maximum=100, length=self.theme.px(120)).pack(side=tk.LEFT)
 
     def _hide_status_progress(self) -> None:
         """隐藏状态栏中的嵌入进度条"""
@@ -3710,52 +4366,40 @@ class App:
     def _start_playback_progress_poll(self) -> None:
         """启动播放进度轮询（主线程定时器，避免播放线程频繁 after 导致卡顿）"""
         self._stop_playback_progress_poll()
+        last_position = None
+        advanced_at = time.monotonic()
+        last_document = None
+        last_status = None
+        excerpt = self._playback_content.rstrip("\n") != self._playback_document.rstrip("\n")
 
         def _poll():
+            nonlocal last_position, advanced_at, last_document, last_status
             self._playback_progress_poll_id = None
             if not self.is_playing:
                 return
             e, t = self._playback_elapsed, self._playback_total
-            if t > 0:
+            moved = e != last_position
+            if moved:
+                last_position = e
+                advanced_at = time.monotonic()
+            if t > 0 and moved:
                 self.progress_var.set(e / t * 100)
-            self._progress_status_var.set(f"播放中 {e:.1f}s / {t:.1f}s")
-            # 根据进度自动滚动、移动光标、高亮小节（多声部同时高亮，考虑 TTS 时长）
-            if t > 0 and self.text.winfo_exists():
-                try:
-                    content = getattr(self, "_playback_content", None) or self.text.get(1.0, tk.END)
-                    if content:
-                        progress = min(e / (t * 0.93), 1.0) if t > 0 else 0
-                        pos = get_position_for_progress(
-                            content, progress,
-                            timeline=getattr(self, "_playback_timeline", None),
-                            actual_total=t,
-                        )
-                        pos = max(0, min(pos, len(content) - 1))
-                        # 若 pos 不在小节内，向前/后寻找最近的有效位置
-                        cur_r, sim_r = get_bar_ranges_at_cursor(content, pos)
-                        if not cur_r and not sim_r:
-                            for delta in range(1, min(200, len(content))):
-                                for p in [pos + delta, pos - delta]:
-                                    if 0 <= p < len(content):
-                                        cr, sr = get_bar_ranges_at_cursor(content, p)
-                                        if cr or sr:
-                                            pos = p
-                                            break
-                                else:
-                                    continue
-                                break
-                        self._playback_bar_pos = pos
-                        self.text.mark_set("insert", f"1.0+{pos}c")
-                        line = content[:pos].count("\n") + 1
-                        self.text.see(f"{line}.0")
-                        self._highlight_bars()
-                        self.text.tag_raise("sel")
-                except tk.TclError:
-                    pass
+            status = _("等待音频…") if time.monotonic() - advanced_at > .65 else _("播放中")
+            display = f"{status} {e:.1f}s / {t:.1f}s"
+            if display != last_status:
+                self._progress_status_var.set(display)
+                last_status = display
+            if t > 0 and self._playback_timeline and (moved or last_document is not self._preview.document):
+                last_document = self._preview.document
+                bar = playing_bar(self._playback_timeline, e / t, actual_total=t)
+                if bar and bar.position >= 0:
+                    bar = bar._replace(position=bar.position + self._playback_offset)
+                self._playback_bar_pos = bar.position if bar else -1
+                self._preview.track(bar, excerpt=excerpt, source=self._playback_document)
             if self.is_playing:
-                self._playback_progress_poll_id = self.root.after(80, _poll)
+                self._playback_progress_poll_id = self.root.after(24, _poll)
 
-        self._playback_progress_poll_id = self.root.after(80, _poll)
+        self._playback_progress_poll_id = self.root.after(1, _poll)
 
     def _stop_playback_progress_poll(self) -> None:
         """停止播放进度轮询"""
@@ -3766,46 +4410,67 @@ class App:
                 pass
             self._playback_progress_poll_id = None
 
-    def _on_preview_finished(self, play_id: int):
-        """预览结束时调用；仅当 play_id 与当前一致时更新 UI（避免被替换的旧预览覆盖状态）"""
-        if play_id != self._preview_play_id:
-            return
+    def _finish_audio(self) -> bool:
+        """归还播放器。已取消任务的返回值及迟到错误不应再更新界面。"""
+        self.player.set_progress_callback(None)
         self.is_playing = False
+        self._exporting = False
         self.btn_play.config(state=tk.NORMAL)
         self.btn_play_segment.config(state=tk.NORMAL)
         self.btn_stop.config(state=tk.DISABLED)
-        self.progress_var.set(0)
-        self.status_label.config(text=_("预览完成"))
-        self._hide_status_progress()
+        if hasattr(self, "_mix_slider"):
+            self._mix_slider.state(["!disabled"])
+        self._audio_export_menu.entryconfig(self._audio_export_index, state=tk.NORMAL)
+        if self._progress_win:
+            self._progress_win.close()
+            self._progress_win = None
+        if self._quitting:
+            self.root.quit()
+            return False
+        if self._stopping:
+            self._stopping = False
+            self.progress_var.set(0)
+            self.status_label.config(text=_("已停止"))
+            if self._pending_preview:
+                score, self._pending_preview = self._pending_preview, None
+                self._preview_bar(score)
+            return False
+        return True
 
-    def _on_play_finished(self):
-        self.is_playing = False
+    def _on_play_finished(self, error: Exception | None = None, tb: str | None = None, preview: bool = False):
+        self._listening = None
+        if self._measure_editor:
+            self._measure_editor.listen.config(text=_("试听合奏"))
         self._playback_bar_pos = None
         self._playback_timeline = None
         self._playback_content = ""
+        self._playback_document = ""
+        self._playback_offset = 0
+        self._preview.track(None)
         self._stop_playback_progress_poll()
-        self._schedule_highlights()
-        self.btn_play.config(state=tk.NORMAL)
-        self.btn_play_segment.config(state=tk.NORMAL)
-        self.btn_stop.config(state=tk.DISABLED)
-        self.progress_var.set(100)
-        self.status_label.config(text=_("播放完成"))
         self._hide_status_progress()
-        aid = getattr(self, "_progress_show_after_id", None)
-        if aid is not None:
-            try:
-                self.root.after_cancel(aid)
-            except tk.TclError:
-                pass
-            self._progress_show_after_id = None
-        pw = getattr(self, "_progress_win", None)
-        if pw:
-            pw.close()
-    
+        self._schedule_highlights()
+        if not self._finish_audio():
+            return
+        self.progress_var.set(0 if preview or error else 100)
+        if preview:
+            self.status_label.config(text=_("试听失败") if error else _("预览完成"))
+        else:
+            self.status_label.config(text=_("播放失败") if error else _("播放完成"))
+        if error:
+            self._show_audio_error(_("播放错误"), error, tb, preview=preview)
+
     def _on_stop(self):
+        if not self.is_playing:
+            return
+        self._pending_preview = None
+        self._stopping = True
         self.player.stop()
+        self.btn_stop.config(state=tk.DISABLED)
+        if self._progress_win:
+            self._progress_win.disable_stop()
         self.status_label.config(text=_("已停止"))
-    
+
     def run(self):
         def _grab_focus():
             self.root.lift()

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
+from src.utils.track_visibility import without_visibility
+
 if TYPE_CHECKING:
     from src.core.parser import ParsedScore
 
@@ -147,33 +149,61 @@ def get_cached_audio(cache_key: str) -> Optional[tuple[np.ndarray, float]]:
     从缓存加载音频。返回 (float32 数组, 时长秒) 或 None。
     命中时更新文件 mtime，便于按访问时间逐出。
     """
+    cached = get_cached_audio_with_timing(cache_key)
+    return cached[:2] if cached is not None else None
+
+
+def get_cached_audio_with_timing(
+    cache_key: str, *, require_timing: bool = False,
+) -> Optional[tuple[np.ndarray, float, list[tuple[float, float]] | None]]:
+    """同时读取整曲可选的逐段时长（旁白秒数、音乐秒数）。"""
     path = _cache_dir() / f"{cache_key}.npz"
     if not path.exists():
         return None
     try:
-        data = np.load(path, allow_pickle=False)
-        audio = data["audio"]
-        duration = float(data["duration"])
+        with np.load(path, allow_pickle=False) as data:
+            timing = None
+            if "timing" in data:
+                values = data["timing"]
+                if values.ndim != 2 or values.shape[1] != 2:
+                    return None
+                if not np.isfinite(values).all() or (values < 0).any():
+                    return None
+                timing = [(float(tts), float(music)) for tts, music in values]
+            elif require_timing:
+                # 旁白缺少时长时跳过旧缓存，避免将整曲解压到内存后再重新混音。
+                return None
+            audio = data["audio"].astype(np.float32, copy=False)
+            duration = float(data["duration"])
         _touch_cache_file(cache_key)
-        return audio.astype(np.float32), duration
+        return audio, duration, timing
     except Exception:
         return None
 
 
-def save_audio_to_cache(cache_key: str, audio: np.ndarray, duration: float) -> None:
+def save_audio_to_cache(
+    cache_key: str, audio: np.ndarray, duration: float, *,
+    timing: list[tuple[float, float]] | None = None,
+) -> None:
     """将音频保存到缓存，超出限制时按 mtime 逐出旧项"""
     _evict_if_needed()
     path = _cache_dir() / f"{cache_key}.npz"
     try:
-        np.savez_compressed(path, audio=audio.astype(np.float32), duration=duration)
+        extra = {"timing": np.asarray(timing, dtype=np.float64)} if timing is not None else {}
+        np.savez_compressed(path, audio=audio.astype(np.float32), duration=duration, **extra)
         _evict_if_needed()
     except Exception:
         pass
 
 
-def cache_key_play(score_text: str, sound_library_path: str, sample_rate: int) -> str:
+def cache_key_play(score_text: str, sound_library_path: str, sample_rate: int, bank_version: str = "") -> str:
     """全曲播放的缓存键"""
-    return _make_hash("play", score_text, sound_library_path, sample_rate)
+    return _make_hash("play_v8", without_visibility(score_text), sound_library_path, sample_rate, bank_version)
+
+
+def cache_key_vocals(tracks: list, sample_rate: int, bank_version: str, base_url: str, key: str = "") -> str:
+    """按实际分配后的音节和时刻缓存，包含上段余词、清唱覆盖音色和本地声库版本。"""
+    return _make_hash("vocals_v1", tracks, sample_rate, bank_version, base_url, key)
 
 
 def cache_key_tts(text: str, lang: str, voice_id: Optional[int], sample_rate: int) -> str:
@@ -245,7 +275,7 @@ def _lyrics_fingerprint(score: "ParsedScore", section_index: int) -> list:
 
 def cache_key_lyrics(score_text: str, section_index: int, sample_rate: int) -> str:
     """歌词歌声合成的缓存键（基于全文，兼容旧逻辑）"""
-    return _make_hash("lyrics", score_text, section_index, sample_rate)
+    return _make_hash("lyrics_v3", without_visibility(score_text), section_index, sample_rate)
 
 
 def cache_key_lyrics_from_parsed(
@@ -257,4 +287,4 @@ def cache_key_lyrics_from_parsed(
     """歌词歌声合成的缓存键（仅侦测人声轨变动，伴奏等修改不失效）。
     voice_id_override 有值时纳入缓存键，避免清唱生成时不同音色共用缓存。"""
     fp = _lyrics_fingerprint(score, section_index)
-    return _make_hash("lyrics_v2", fp, section_index, sample_rate, voice_id_override)
+    return _make_hash("lyrics_v3", fp, section_index, sample_rate, voice_id_override)

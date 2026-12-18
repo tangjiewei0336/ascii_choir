@@ -2,8 +2,10 @@
 """
 ASCII Choir PyInstaller 打包配置
 用法: pip install -r requirements.txt && pyinstaller ascii_choir.spec
+可选 Windows x64 桥接器：打包前运行 python scripts/build_synthv_host.py
 """
 import sys
+from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules, collect_all
 
 # Windows 上 numpy 需 collect_all 才能正确打包 DLL
@@ -17,18 +19,28 @@ except Exception:
 
 # 音色头像等内嵌 JSON（Path(__file__).parent 会解析到 bundle 内）
 voice_bundled = [
+    ("src/locales/*.json", "src/locales"),
+    ("src/voice/synthv_live.lua", "src/voice"),
     ("src/voice/speaker_info_bundled.json", "src/voice"),
     ("src/voice/speakers_full_bundled.json", "src/voice"),
 ]
 
+# 仅 Windows 构建的 VST3 宿主和接口许可证。插件及歌手由用户另行安装。
+sv_binaries, sv_datas = [], []
+sv_dir = Path(SPECPATH) / "build" / "synthv"
+sv_host = sv_dir / "synthv_host.exe"
+if sys.platform == "win32" and sv_host.is_file():
+    sv_binaries.append((str(sv_host), "synthv"))
+    sv_datas.append((str(sv_dir / "LICENSE.vst3_pluginterfaces.txt"), "synthv"))
+
 a = Analysis(
     ["main.py"],
     pathex=[],
-    binaries=numpy_binaries + vc_binaries,
+    binaries=numpy_binaries + vc_binaries + sv_binaries,
     # sound_library、workspaces 不打包，放 exe 同目录；音色头像 JSON、voicevox_core 需打包
-    datas=numpy_datas + voice_bundled + vc_datas,
+    datas=numpy_datas + voice_bundled + vc_datas + sv_datas,
     hiddenimports=[
-        "numpy", "Pillow",
+        "numpy", "PIL",
         "sounddevice", "soundfile",
         "edge_tts", "audioread", "pydub", "audioop",
         "voicevox_core",
@@ -68,6 +80,6 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    upx_exclude=["synthv_host.exe"],
     name="ASCII_Choir",
 )

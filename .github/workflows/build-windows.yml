@@ -24,8 +24,16 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
+      - name: Build Synthesizer V host (x64)
+        run: python scripts/build_synthv_host.py
+
       - name: Build with PyInstaller
         run: pyinstaller ascii_choir.spec
+
+      - name: Verify bundled host and license
+        run: |
+          $dir = "dist\ASCII_Choir\_internal\synthv"
+          Get-Item -LiteralPath "$dir\synthv_host.exe", "$dir\LICENSE.vst3_pluginterfaces.txt" -ErrorAction Stop
 
       - name: Copy resources to dist
         run: bash scripts/copy_resources_to_dist.sh

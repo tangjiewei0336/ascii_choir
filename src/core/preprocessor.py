@@ -10,7 +10,7 @@ from src.utils.frozen_path import get_app_root
 LIB_DIR = get_app_root() / "workspaces" / "lib"
 
 
-def expand_imports(content: str, base_dir: Path | None) -> str:
+def expand_imports(content: str, base_dir: Path | None, *, offsets: list[int] | None = None) -> str:
     """
     将 content 中的 \\import{文件名} 替换为对应文件内容。
     支持递归导入；检测循环导入并抛出异常。
@@ -18,6 +18,8 @@ def expand_imports(content: str, base_dir: Path | None) -> str:
     查找顺序：base_dir -> workspaces/lib
     """
     if base_dir is None or not base_dir.is_dir():
+        if offsets is not None:
+            offsets.extend(range(len(content)))
         return content
 
     def _resolve_path(filename: str) -> Path:
@@ -37,9 +39,13 @@ def expand_imports(content: str, base_dir: Path | None) -> str:
         last_end = 0
         for m in pattern.finditer(text):
             result.append(text[last_end : m.start()])
+            if not visited and offsets is not None:
+                offsets.extend(range(last_end, m.start()))
             filename = m.group(1).strip()
             if not filename:
                 result.append(m.group(0))
+                if not visited and offsets is not None:
+                    offsets.extend(range(m.start(), m.end()))
                 last_end = m.end()
                 continue
             resolved = _resolve_path(filename)
@@ -59,8 +65,13 @@ def expand_imports(content: str, base_dir: Path | None) -> str:
             expanded = _expand(sub_content, visited)
             visited.discard(canon)
             result.append(expanded)
+            if not visited and offsets is not None:
+                # Imported bars navigate to the directive in the current file.
+                offsets.extend([m.start()] * len(expanded))
             last_end = m.end()
         result.append(text[last_end:])
+        if not visited and offsets is not None:
+            offsets.extend(range(last_end, len(text)))
         return "".join(result)
 
     return _expand(content, set())
