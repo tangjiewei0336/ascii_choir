@@ -13,7 +13,8 @@ from src.voice import synthv, synthv_project, synthv_vst
 from src.voice.lyrics_synth import synthesize_acappella
 
 
-SCORE = r"""\bpm{120}
+SCORE = r"""// @mixer classic
+\bpm{120}
 \lyrics{そ}{0}{sv:teto}{0}{50}
 \lyrics{ら}{1}{sv:gumi}{0}{25}
 & |1- 0-|

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Optional
 
 from src.utils.track_visibility import SCORE_COMMENT
+from src.core.mix import MixError, MixSettings, parse_mix
 
 
 class ParseError(Exception):
@@ -166,6 +167,7 @@ class ParsedScore:
     # Optional read-only editor snapshots share unchanged parts. Public parses
     # without a previous snapshot still return completely independent scores.
     _part_keys: list[list[tuple]] = field(default_factory=list, repr=False, compare=False)
+    mix: MixSettings = field(default_factory=MixSettings)
 
 
 def _copy_settings(s: GlobalSettings) -> GlobalSettings:
@@ -1369,6 +1371,16 @@ def _extract_and_expand_defines_with_mapping(stripped_text: str) -> tuple[str, l
 
 
 def parse(text: str, expand_defines: bool = True, *, previous: ParsedScore | None = None) -> ParsedScore:
+    try:
+        mix = parse_mix(text)
+    except MixError as exc:
+        raise ParseError(text.count("\n", 0, exc.start) + 1, 1, str(exc), exc.start, exc.end) from exc
+    score = _parse_music(text, expand_defines, previous)
+    score.mix = mix
+    return score
+
+
+def _parse_music(text: str, expand_defines: bool, previous: ParsedScore | None) -> ParsedScore:
     if expand_defines:
         text = _strip_comments(text)
         text = _extract_and_expand_defines(text)

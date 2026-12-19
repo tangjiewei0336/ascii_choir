@@ -2,6 +2,7 @@
 from collections.abc import Iterable
 from functools import lru_cache
 import re
+from src.core.mix import DIRECTIVE
 
 
 # Only a whole, well-formed comment line belongs to the editor. A trailing
@@ -13,7 +14,7 @@ _HIDE = re.compile(
 )
 # An ordinary comment keeps its line break. A visibility line is removed
 # entirely so inserting it between two & lines cannot split a section.
-SCORE_COMMENT = re.compile(rf"{_HIDE.pattern}|//[^\n]*", re.MULTILINE)
+SCORE_COMMENT = re.compile(rf"{_HIDE.pattern}|{DIRECTIVE.pattern}|//[^\n]*", re.MULTILINE)
 
 
 def hidden_tracks(source: str) -> frozenset[int]:

@@ -7,6 +7,7 @@ import tkinter as tk
 import pytest
 
 from src.ui import gui
+from src.ui.mixer_dialog import MixerDialog
 from src.voice import synthv_live
 
 
@@ -29,6 +30,8 @@ def window(tmp_path_factory):
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(gui.tk, "Tk", lambda: root)
     monkeypatch.setattr(gui.LyricEditor, "deiconify",
+                        lambda dialog: (dialog.attributes("-alpha", 0), tk.Toplevel.deiconify(dialog)))
+    monkeypatch.setattr(MixerDialog, "deiconify",
                         lambda dialog: (dialog.attributes("-alpha", 0), tk.Toplevel.deiconify(dialog)))
     monkeypatch.setattr(gui, "_config_dir", lambda: tmp_path / "cfg")
     monkeypatch.setattr(gui, "_ensure_example_workspace", lambda: workspace)
@@ -398,9 +401,10 @@ def test_zoom_layout_and_notation(editor):
     assert app._editor_font.metrics("linespace") == size
     assert not app.text.edit_modified()
     if sys.platform == "win32":
-        assert app.player.live_accompaniment_gain == 0.5
+        assert app.player.live_accompaniment_gain == 1.0
         app._mix_slider.set(0)
         assert app.player.live_accompaniment_gain == 0
+        app._mix_slider.set(100)
 
 
 def test_workspace_switch_preserves_pending_edit_and_newlines(editor):
@@ -697,6 +701,89 @@ def test_drum_gutter_opens_a_key_and_notes_still_jump_to_source(editor, monkeypa
     app.root.update()
     assert view.focus_part == 0 and app.text.get("insert", "insert+4c") == "|..2"
     assert app.text.get("1.0", "end-1c") == source
+
+
+def test_mixer_draft_cancel_preset_undo_and_preview_snapshot(editor):
+    app = editor
+    app.current_file_path = None
+    source = "// @track 1 吉他\n// @hide 1\n& |1---|2---|\n& [guitar_electric]|5---|6---|"
+    app._load_sample(source)
+    app._update_preview()
+    app.text.mark_set("insert", "4.24")
+    panel = app._on_mixer()
+    app.root.update()
+    assert panel.part == 1 and "drive" in panel._controls
+    panel._controls["pan"][0].set("200")
+    panel.save()
+    assert panel.winfo_exists()
+    panel._controls["pan"][0].set("40")
+    panel._controls["tone"][1].set(-3)
+    panel._commit()
+    assert panel.draft.tracks[1] == {"pan": 40., "tone": -3.}
+    panel.destroy()
+    assert app.text.get("1.0", "end-1c") == source
+    panel = app._on_mixer()
+    panel._controls["gain"][0].set("-8.5")
+    panel.preset.current(1)
+    panel._preset()
+    panel._select(0)
+    assert "drive" not in panel._controls
+    panel.save()
+    app._update_preview()
+    assert app.text.get("1.0", "end-1c") == "// @mixer b\n// @mix 1 gain=-8.5\n" + source
+    assert app._preview.document.score.mix.tracks == {1: {"gain": -8.5}}
+    app._on_undo()
+    assert app.text.get("1.0", "end-1c") == source
+
+
+def test_mixer_operates_on_measure_draft_and_keeps_legacy_balance(editor):
+    app = editor
+    app.current_file_path = None
+    app._load_sample("\\lyrics{きょ/う}{0}{sv:teto}\n& |1- 2-|\n& [drums][15vb]|1---|")
+    app._mode_button.invoke()
+    app.root.update()
+    sheet = app._measure_editor
+    sheet.rows[0].melody.set("1- 4-")
+    panel = app._on_mixer()
+    panel._select(0)
+    assert "expression" in panel._controls
+    panel._set("style", "gentle")
+    panel._select(1)
+    assert "kick" in panel._controls and "strum" not in panel._controls
+    panel.preset.current(2)
+    panel._preset()
+    panel._reset_all()
+    assert panel.draft.legacy
+    panel.save()
+    app.root.update()
+    assert "1- 4-" in sheet.book.source and sheet.book.score.mix.legacy
+    if sys.platform == "win32":
+        assert app.player.live_accompaniment_gain == .5
+    app._mode_button.invoke()
+    app._sync_mix_balance("c")
+
+
+def test_mixer_spectrum_runs_off_thread_and_clears_when_editing(editor, monkeypatch):
+    import numpy as np
+    app = editor
+    app.current_file_path = None
+    app._load_sample("& |1---|2---|")
+    dialog = app._on_mixer()
+    t = np.arange(2*44100)/44100
+    samples = np.sin(t * (2*np.pi*440)).astype("f")*.1
+    monkeypatch.setattr(app.player, "_load_wav", lambda *a, **kw: samples)
+    dialog.tabs.select(2)
+    dialog.run("measure")
+    assert dialog._player is not None
+    end = time.monotonic()+5
+    while dialog._player is not None and time.monotonic() < end:
+        app.root.update()
+        time.sleep(.01)
+    assert dialog.spectrum.mix.seconds == 4
+    assert dialog._player is None
+    dialog._controls["gain"][1].set(-8)
+    assert dialog.spectrum.mix is None
+    dialog.destroy()
 
 
 def test_measure_eye_preserves_draft_and_hidden_tracks_remain_editable(editor):

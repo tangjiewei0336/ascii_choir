@@ -4,6 +4,7 @@
 import re
 from pathlib import Path
 
+from src.core.mix import DIRECTIVE
 from src.utils.frozen_path import get_app_root
 
 # 库扫描位置：workspaces/lib，\import 在 base_dir 未找到时会在此查找
@@ -62,7 +63,8 @@ def expand_imports(content: str, base_dir: Path | None, *, offsets: list[int] | 
                 raise FileNotFoundError(f"导入文件不存在: {filename}")
             except OSError as e:
                 raise OSError(f"无法读取导入文件 {filename}: {e}") from e
-            expanded = _expand(sub_content, visited)
+            # An imported part contributes notes, not a second master mixer.
+            expanded = _expand(DIRECTIVE.sub("", sub_content), visited)
             visited.discard(canon)
             result.append(expanded)
             if not visited and offsets is not None:

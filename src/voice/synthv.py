@@ -202,6 +202,33 @@ def clear_stems(tracks: list[VoiceTrack]) -> None:
     _stem_file(tracks).unlink(missing_ok=True)
 
 
+def read_tracks(tracks, enabled, sample_rate, *, window=None, should_stop=None):
+    """Yield individual imported voices, retaining their musical frame offsets."""
+    from src.voice.lyrics_synth import _apply_gain_envelope
+
+    try:
+        with np.load(_stem_file(tracks), allow_pickle=False) as saved:
+            for i, track in enumerate(tracks):
+                if should_stop:
+                    should_stop()
+                if not enabled(track.part):
+                    continue
+                raw = _resample(saved[f"arr_{i}"], _RATE, sample_rate)
+                start, end = 0, len(raw)
+                if window:
+                    start = max(0, window[0] - sample_rate)
+                    end = min(len(raw), window[1] + sample_rate)
+                if start < end:
+                    audio = _apply_gain_envelope(raw[start:end], sample_rate, track.notes,
+                                                 include_tails=True, offset_samples=start)
+                    yield track, start, audio
+                del raw
+    except InterruptedError:
+        raise
+    except (OSError, KeyError, ValueError) as exc:
+        raise SynthVError("分轨副本损坏，请重新导入分轨 WAV。") from exc
+
+
 def stem_excerpt(tracks: list[VoiceTrack], part: int | None, start: int, end: int) -> np.ndarray | None:
     """Read one part (or the ensemble) on the 44.1 kHz music clock. No TTS offsets."""
     from src.voice.lyrics_synth import _apply_gain_envelope
@@ -225,6 +252,35 @@ def stem_excerpt(tracks: list[VoiceTrack], part: int | None, start: int, end: in
     return mix
 
 
+def _plugin_stems(tracks, should_stop, on_progress):
+    """Keep dry takes independent of faders, solo selection and instrument edits."""
+    from src.audio.audio_cache import cache_key_vocals, get_cached_audio, save_audio_to_cache
+
+    keys = [cache_key_vocals([_stem_file([t]).stem], _RATE, _plugin_version(t.voice), "sv1-dry")
+            for t in tracks]
+    result = []
+    missing = []
+    for i, key in enumerate(keys):
+        if should_stop and should_stop():
+            raise InterruptedError
+        cached = get_cached_audio(key)
+        if cached is not None and cached[0].ndim == 1:
+            result.append(cached[0])
+        else:
+            missing.append(i)
+            result.append(None)
+    if missing:
+        fresh = _render_plugin([tracks[i] for i in missing], should_stop, on_progress)
+        if len(fresh) != len(missing):
+            raise SynthVError("Synthesizer V 返回的音轨数量与请求不一致。")
+        for i, take in zip(missing, fresh):
+            if should_stop and should_stop():
+                raise InterruptedError
+            result[i] = take
+            save_audio_to_cache(keys[i], take, len(take)/_RATE)
+    return result
+
+
 def synthesize_tracks(tracks: list[VoiceTrack], sample_rate: int, should_stop=None, on_progress=None) -> list[np.ndarray]:
     """优先采用用户明确导入的整组分轨，否则启动独立的 VST3 宿主。"""
     if not tracks:
@@ -244,5 +300,5 @@ def synthesize_tracks(tracks: list[VoiceTrack], sample_rate: int, should_stop=No
         if missing:
             raise SynthVSetupRequired(f"未找到匹配的分轨。请导入 WAV，或先在「音色 → Synthesizer V」"
                                       f"试唱并启用 {'、'.join(missing)}。")
-        stems = _render_plugin(tracks, should_stop, on_progress)
+        stems = _plugin_stems(tracks, should_stop, on_progress)
     return [_resample(stem, _RATE, sample_rate) for stem in stems]

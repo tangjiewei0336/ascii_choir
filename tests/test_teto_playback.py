@@ -37,7 +37,8 @@ class TetoPlaybackTests(unittest.TestCase):
         self.player.sample_rate = RATE
 
     def test_ties_carry_over_and_rests_across_tempo_change(self):
-        score = r"""\bpm{120}
+        score = r"""// @mixer classic
+\bpm{120}
 \lyrics{あ/い/う}{0}{teto}{0}{100}
 & |1 ~1 2 0|
 & |5 0 0 0|
@@ -82,7 +83,8 @@ class TetoPlaybackTests(unittest.TestCase):
         np.testing.assert_allclose(teto, 0.5, atol=1e-6)
 
     def test_vowel_continues_across_sections(self):
-        score = r"""\lyrics{あ/-/い}{0}{teto}{0}{100}
+        score = r"""// @mixer classic
+\lyrics{あ/-/い}{0}{teto}{0}{100}
 & |1---|
 
 & |1- 2-|"""

@@ -14,6 +14,7 @@ from src.voice.lyrics_synth import VocalPlan, _apply_gain_envelope
 
 R = 44100
 SCORE = (
+    "// @mixer classic\n"  # exact dry-mono gain/crop regression
     "\\bpm{120}\n\\lyrics{た/ち/つ}{0}{sv:teto}{0}{100}\n"
     "\\lyrics{さ/し/す}{1}{sv:gumi}{0}{50}\n"
     "& |1---|2---|3---|\n& |3---|4---|5---|"
@@ -84,7 +85,7 @@ def test_tempo_changes_and_narration_do_not_shift_the_voices(player):
 
 
 def test_instrument_only_renders_selected_bar_and_stops_independently(player):
-    score = parse("\\bpm{120}\n& |1---|2---|3---|\n& |4---|5---|6---|")
+    score = parse("// @mixer classic\n\\bpm{120}\n& |1---|2---|3---|\n& |4---|5---|6---|")
     player._render_notes = Mock(return_value=(np.ones(R * 2, np.float32), 2))
     child = player.for_audition()
     clip = audition.render_measure(child, score, (0, 1), 1)

@@ -4,6 +4,7 @@
 """
 import re
 from dataclasses import dataclass
+from src.core.mix import MixError, parse_mix
 
 from src.core.parser import (
     parse as _parse,
@@ -539,6 +540,11 @@ def validate(text: str, *, previous: ParsedScore | None = None) -> tuple[ParsedS
 
     try:
         score = _parse(expanded, expand_defines=False, previous=previous)
+        score.mix = parse_mix(text)
+    except MixError as exc:
+        line, column = _pos_to_line_col(text, exc.start)
+        diags.append(Diagnostic(line, column, str(exc), "error", exc.start, exc.end))
+        return None, diags
     except ParseError as e:
         start_pos = e.start_pos
         end_pos = e.end_pos

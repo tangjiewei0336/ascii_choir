@@ -134,19 +134,32 @@ def make_project(tracks: list[VoiceTrack], *, lead_seconds: float = 0.0) -> dict
 
 def score_tracks(text: str, base_dir: str | None) -> list[VoiceTrack]:
     """只收集 Synthesizer V 人声。伴奏和篇章间 TTS 留在 ASCII Choir。"""
+    return _score_and_tracks(text, base_dir)[1]
+
+
+def _score_and_tracks(text, base_dir):
     from src.core.preprocessor import expand_imports
     from src.core.scheduler import schedule_segments
     from src.core.validator import parse
     from src.voice.lyrics_synth import collect_synthv_tracks
 
     score = parse(expand_imports(text, Path(base_dir) if base_dir else None))
-    return collect_synthv_tracks(score, schedule_segments(score))
+    return score, collect_synthv_tracks(score, schedule_segments(score))
 
 
-def export_score(text: str, base_dir: str | None, path: Path) -> list[VoiceTrack]:
+def export_score(text: str, base_dir: str | None, path: Path, *, expressive=True) -> list[VoiceTrack]:
     """将编辑器的渲染选项预设为在工程目录生成独立人声分轨。"""
-    tracks = score_tracks(text, base_dir)
+    from src.core.mix import track_roles
+    from src.voice.expression import phrasing, project_parameters
+
+    score, tracks = _score_and_tracks(text, base_dir)
     project = make_project(tracks)
+    if expressive:
+        peers = track_roles(score).get("vocal", [])
+        for track, group in zip(tracks, project["tracks"], strict=True):
+            mix = score.mix.resolve(track.part, "vocal", peers)
+            controls = project_parameters(phrasing(track.notes, mix), _BLICK_PER_SECOND)
+            group["mainGroup"]["parameters"].update(controls)
     project["renderConfig"].update(
         destination=str(path.resolve().parent), filename=path.stem, exportMixDown=False,
     )

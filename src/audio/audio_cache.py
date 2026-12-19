@@ -5,6 +5,7 @@
 import hashlib
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -186,19 +187,33 @@ def save_audio_to_cache(
     timing: list[tuple[float, float]] | None = None,
 ) -> None:
     """将音频保存到缓存，超出限制时按 mtime 逐出旧项"""
-    _evict_if_needed()
     path = _cache_dir() / f"{cache_key}.npz"
+    temp = None
     try:
         extra = {"timing": np.asarray(timing, dtype=np.float64)} if timing is not None else {}
-        np.savez_compressed(path, audio=audio.astype(np.float32), duration=duration, **extra)
+        # Compress short takes, but don't hold up playback to deflate entire stereo songs.
+        samples = audio.astype(np.float32, copy=False)
+        if samples.nbytes > get_cache_size_limit_mb() * 1024 * 1024:
+            return
+        save = np.savez if samples.nbytes >= 4 * 1024**2 else np.savez_compressed
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
+            temp = Path(handle.name)
+            save(handle, audio=samples, duration=duration, **extra)
+        temp.replace(path)
         _evict_if_needed()
     except Exception:
         pass
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def cache_key_play(score_text: str, sound_library_path: str, sample_rate: int, bank_version: str = "") -> str:
     """全曲播放的缓存键"""
-    return _make_hash("play_v8", without_visibility(score_text), sound_library_path, sample_rate, bank_version)
+    return _make_hash("play_v9_stereo", without_visibility(score_text), sound_library_path, sample_rate, bank_version)
 
 
 def cache_key_vocals(tracks: list, sample_rate: int, bank_version: str, base_url: str, key: str = "") -> str:

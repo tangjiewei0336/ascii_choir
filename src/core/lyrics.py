@@ -33,16 +33,19 @@ def is_hold_lyric(lyric: str) -> bool:
     return not lyric or lyric.strip() in ("-", "ー", "−", "―")
 
 
-_YO_LONG = re.compile(r"(?<=[よょヨョ])[うウ]")
+# Include voiced kana, contracted sounds (しょう), small ォ and kana written を.
+_O_END = "おぉこごそぞとどのほぼぽもよょろをオォコゴソゾトドノホボポモヨョロヲヺ"
+_O_LONG = re.compile(rf"(?<=[{_O_END}])[うウ]")
 
 
 def japanese_pronunciation(text: str, previous: str = "") -> tuple[str, bool]:
-    """Keep よう on the page, but sing a single yo. A separate う carries its vowel."""
-    if any("\uff66" <= c <= "\uff9f" for c in text):
-        text = unicodedata.normalize("NFKC", text)
-    if text in ("う", "ウ") and previous.endswith(("よ", "ょ", "ヨ", "ョ", "ﾖ", "ｮ")):
-        return ("オ" if text == "ウ" else "お"), True
-    return _YO_LONG.sub("", text), False
+    """Sing a following う on the preceding o vowel, preserving written slots."""
+    text = unicodedata.normalize("NFKC", text)
+    if text in ("う", "ウ") and previous:
+        previous = unicodedata.normalize("NFKC", previous)
+        if previous[-1] in _O_END:
+            return ("オ" if text == "ウ" else "お"), True
+    return _O_LONG.sub("", text), False
 
 
 def take_syllable(

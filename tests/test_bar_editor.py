@@ -121,7 +121,7 @@ def test_full_arrangement_roundtrip_and_last_drum_housekeeping():
     segments = schedule_segments(book.score)
     assert sum(s.duration for s in segments) == pytest.approx(241 * 240 / 189)
     assert [sum(n[2] is not None for n in tr.notes) for tr in collect_synthv_tracks(book.score, segments)] == [
-        624, 385, 12, 15,
+        623, 385, 12, 15,  # the last same-pitch o + u is now one sustained vowel
     ]
     assert book.cell(9, 0).words == ("し", "つ", "の", "ま", "ど")
     assert book.cell(241, 9).pitches == ("F2", "F2", "F2", "C2")

@@ -18,6 +18,7 @@ class Excerpt:
     live: list[VoiceTrack]
     lead: float
     length: float
+    start: float = 0.
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,13 @@ def render_measure(player: Player, score: ParsedScore, address: tuple[int, int],
     segments = schedule_segments(score)
     plan = VocalPlan(score, segments, rate)
     start, end, lead, length = _window(score, segments, plan, address, neighbors)
+    if not score.mix.legacy:
+        from src.audio.mixer import Ensemble
+        ensemble = Ensemble(player, score, segments, part=part, plan=plan)
+        window = (start, end)
+        ensemble.prepare_voices(live=bool(ensemble.sv and synthv_live.connected()), window=window)
+        mix = ensemble.render(window)
+        return _finish_excerpt(mix, ensemble.live, lead, length, rate, start)
     mix = np.zeros(end - start, dtype=np.float32)
     tracks = plan.synthv_tracks()
     live = []
@@ -125,6 +133,10 @@ def render_measure(player: Player, score: ParsedScore, address: tuple[int, int],
             audio = player._render_notes(local)[0][a - origin:b - origin]
             out[:len(audio)] += audio * (player.live_accompaniment_gain if tracks else 1.0)
     check()
+    return _finish_excerpt(mix, live, lead, length, rate, start)
+
+
+def _finish_excerpt(mix, live, lead, length, rate, start=0):
     if not live and not mix.any():
         raise ValueError(_("所选范围内没有可听的音符，请检查休止符、配词和音量。"))
     peak = np.max(np.abs(mix), initial=0.0)
@@ -133,14 +145,21 @@ def render_measure(player: Player, score: ParsedScore, address: tuple[int, int],
     n = min(round(rate * .004), len(mix) // 2)
     if n:
         ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)
+        if mix.ndim == 2:
+            ramp = ramp[:, None]
         mix[:n] *= ramp
         mix[-n:] *= ramp[::-1]
-    return Excerpt(mix, live, lead / rate, length / rate)
+    return Excerpt(mix, live, lead / rate, length / rate, start / rate)
 
 
 def play_measure(player, score, address, part, neighbors, position):
     """Report time relative to the selected bar only, on the output clock."""
     clip = render_measure(player, score, address, part, neighbors)
+    play_excerpt(player, clip, position)
+
+
+def play_excerpt(player, clip, position=lambda _time: None):
+    """Play exactly the samples used for metering, including live singers if needed."""
     if player._stop_requested:
         return
 

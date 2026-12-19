@@ -1,4 +1,4 @@
-"""Play a mono mix with progress tied to the output device, including during underruns."""
+"""Play mono or stereo on the output device clock, including during underruns."""
 from collections.abc import Callable
 
 import numpy as np
@@ -25,7 +25,8 @@ def play_samples(audio: np.ndarray, rate: int, should_stop: Callable[[], bool], 
         if not getattr(status, "output_underflow", False):
             audible = max(audible, cursor - round(delay * rate))
         count = min(frames, len(audio) - cursor)
-        buffer[:count] = audio[cursor:cursor + count, None]
+        block = audio[cursor:cursor + count]
+        buffer[:count] = block[:, None] if block.ndim == 1 else block
         cursor += count
         if cursor == len(audio):
             buffer[count:].fill(0)

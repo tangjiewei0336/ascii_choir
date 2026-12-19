@@ -406,8 +406,10 @@ class App:
         file_menu.add_command(label=_("导出打印谱 (A4 PDF / JPG)…"), command=self._on_export_a4)
         file_menu.add_command(label=_("导出带歌词简谱 (JPG)..."), command=self._on_export_lyrics_jpg)
         file_menu.add_command(label=_("导出为 MP3..."), command=self._on_export_mp3)
+        mp3_index = file_menu.index(tk.END)
+        file_menu.add_command(label=_("导出为 WAV (24-bit)..."), command=lambda: self._on_export_mp3(wav=True))
         self._audio_export_menu = file_menu
-        self._audio_export_index = file_menu.index(tk.END)
+        self._audio_export_indices = (mp3_index, file_menu.index(tk.END))
         file_menu.add_command(label=_("导出为 MIDI..."), command=self._on_export_midi)
         file_menu.add_command(label=_("导入 MIDI..."), command=self._on_import_midi)
         file_menu.add_separator()
@@ -435,6 +437,8 @@ class App:
         edit_menu.add_command(label=_("复制全部到剪贴板"), command=self._on_copy_all, accelerator="Ctrl+Shift+C")
 
         voice_menu = submenu(_("音色"))
+        voice_menu.add_command(label=_("混音与演奏..."), command=self._on_mixer)
+        voice_menu.add_separator()
         voice_menu.add_command(label=_("VOICEVOX 音色选择..."), command=self._on_voicevox_voices)
         voice_menu.add_command(label=_("VOICEVOX 音声模型管理..."), command=self._on_voicevox_models)
         voice_menu.add_command(label=_("重音 Teto..."), command=self._on_teto)
@@ -598,8 +602,8 @@ class App:
             import traceback
             show_error_detail(self.root, "导出失败", str(e), traceback.format_exc())
 
-    def _on_export_mp3(self):
-        """导出当前简谱为 MP3（或 WAV，若 ffmpeg 不可用）"""
+    def _on_export_mp3(self, *, wav=False):
+        """Export the same local mix used for playback."""
         if not self._finish_measure_edit():
             return
         if self.is_playing:
@@ -630,20 +634,22 @@ class App:
             return
 
         initialdir = str(self.current_file_path.parent) if self.current_file_path else None
-        initialfile = (self.current_file_path.stem + ".mp3") if self.current_file_path else "export.mp3"
+        extension = ".wav" if wav else ".mp3"
+        fmt = "WAV" if wav else "MP3"
+        initialfile = (self.current_file_path.stem if self.current_file_path else "export") + extension
         path = filedialog.asksaveasfilename(
-            title="导出为 MP3",
+            title=_("导出为 WAV (24-bit)...") if wav else _("导出为 MP3..."),
             initialdir=initialdir,
             initialfile=initialfile,
-            defaultextension=".mp3",
-            filetypes=[("MP3 音频", "*.mp3"), ("所有文件", "*.*")],
+            defaultextension=extension,
+            filetypes=[(fmt, "*" + extension)],
         )
         if not path:
             return
 
         self._begin_audio(exporting=True)
         pw = self._progress_win = ProgressWindow(
-            self.root, title="导出 MP3", status_frame=self.status_frame, on_stop=self._on_stop,
+            self.root, title=fmt, status_frame=self.status_frame, on_stop=self._on_stop,
         )
         pw.show()
         pw.update("生成音频中...", 0)
@@ -677,8 +683,11 @@ class App:
 
         def write(audio):
             try:
-                from src.audio.export_mp3 import export_audio_to_mp3
-                out_path, is_mp3 = export_audio_to_mp3(audio, self.player.sample_rate, path)
+                from src.audio.export_mp3 import export_audio_to_mp3, export_wav
+                if wav:
+                    out_path, is_mp3 = export_wav(audio, self.player.sample_rate, path), False
+                else:
+                    out_path, is_mp3 = export_audio_to_mp3(audio, self.player.sample_rate, path)
                 self.root.after(0, _done, True, out_path, is_mp3)
             except Exception as e:
                 import traceback
@@ -688,7 +697,7 @@ class App:
             if not self._finish_audio():
                 return
             if ok:
-                if is_mp3:
+                if is_mp3 or wav:
                     messagebox.showinfo("导出成功", f"已保存到 {msg}")
                 else:
                     messagebox.showinfo("导出完成", f"ffmpeg 不可用，已导出为 WAV：\n{msg}")
@@ -1857,6 +1866,8 @@ class App:
     def _build_live_mix(self, menubar):
         """Set the instrumental balance for both rendered and live vocals."""
         px = self.theme.px
+        self._balances = {"classic": 50, "c": 100, "b": 100}
+        self._balance_preset = "c"
         self._live_mix = tk.Frame(menubar, bg=studio.NAV)
         tk.Label(self._live_mix, text=_("SynthV 伴奏"), font=self.theme.small,
                  bg=studio.NAV, fg=studio.MUTED).pack(side=tk.LEFT)
@@ -1865,6 +1876,7 @@ class App:
 
         def change_gain(percent):
             gain = round(float(percent))
+            self._balances[self._balance_preset] = gain
             value.configure(text=f"{gain}%")
             self.player.live_accompaniment_gain = gain / 100
 
@@ -1872,7 +1884,12 @@ class App:
                                      style="Mix.Horizontal.TScale", command=change_gain)
         self._mix_slider.pack(side=tk.LEFT, padx=(px(10), px(2)))
         value.pack(side=tk.LEFT)
-        self._mix_slider.set(50)
+        self._mix_slider.set(100)
+
+    def _sync_mix_balance(self, preset):
+        if hasattr(self, "_mix_slider") and preset != self._balance_preset and not self.is_playing:
+            self._balance_preset = preset
+            self._mix_slider.set(self._balances[preset])
 
     def _poll_live_badge(self):
         from src.voice import synthv_live
@@ -1933,6 +1950,7 @@ class App:
         button(voices, "Teto UTAU", self._on_teto, style="Flat.TButton")
         button(voices, "SynthV", self._on_synthv, "logo", studio.LILAC, "Flat.TButton")
         tools = group()
+        button(tools, _("混音"), self._on_mixer, style="Live.TButton")
         button(tools, _("乐器面板"), self._on_instrument_panel, "piano", style="Flat.TButton")
         button(tools, _("伴奏辅助"), self._on_accompaniment_panel, "drums", style="Flat.TButton")
         self.auto_wrap_var = tk.BooleanVar(value=False)
@@ -1942,7 +1960,9 @@ class App:
 
         def arrange(event):
             # Keep each action group together on narrow windows and in longer translations.
-            margin, gap, row = px(12), px(14), px(43)
+            margin, row = px(12), px(43)
+            spare = event.width - 2 * margin - sum(g.winfo_reqwidth() for g in groups)
+            gap = max(px(3), min(px(14), spare // max(1, len(groups)-1)))
             x, y = margin, 0
             for g in groups:
                 w, h = g.winfo_reqwidth(), g.winfo_reqheight()
@@ -3279,6 +3299,8 @@ class App:
 
     def _show_diagnostics(self, score, diags):
         self._cached_score = score
+        if score:
+            self._sync_mix_balance(score.mix.preset)
         meter = ""
         if score and score.parts:
             settings = score.section_settings[0] if score.section_settings else score.settings
@@ -3794,6 +3816,63 @@ class App:
         self._last_book = book
         return book
 
+    def _on_mixer(self):
+        from src.core.mix import mix_edits
+        from src.ui.mixer_dialog import MixerDialog
+
+        if not self._finish_measure_edit():
+            return
+        if self.is_playing:
+            self.status_label.config(text=_("请先停止主窗口播放。"))
+            return
+        panel = self._measure_editor
+        source = self.text.get("1.0", "end-1c")
+        try:
+            if panel:
+                book, number, part = panel.book, panel.number, panel.part
+            elif r"\import{" in source:
+                base = self.workspace_root or (self.current_file_path.parent if self.current_file_path else Path.cwd())
+                book = BarBook(expand_imports(source, base))
+                number, part = 1, 0
+            else:
+                book = self._editor_book()
+                number, part = book.at(len(self.text.get("1.0", "insert")))
+            if not book.bars:
+                self.status_label.config(text=_("请先输入旋律或在小节编辑中新增音轨。"))
+                return
+        except (ValueError, ParseError, OSError) as error:
+            self.status_label.config(text=str(error))
+            return
+
+        def publish(settings):
+            if source != self.text.get("1.0", "end-1c"):
+                raise ValueError(_("文本已经改变，请还原后重新打开小节编辑。"))
+            edits = mix_edits(source, settings)
+            if not edits:
+                return
+            self._undo_separator()
+            with self._keep_preview_position():
+                for start, end, line in edits:
+                    self.text.replace(f"1.0+{start}c", f"1.0+{end}c", line)
+            self._undo_separator()
+            self._sync_mix_balance(settings.preset)
+            if panel:
+                panel.book = self._editor_book()
+                panel.show(number, part, discard=True, focus=True)
+            self._schedule_auto_save()
+            self._schedule_preview(delay=10)
+            self._schedule_highlights()
+
+        def audition(preset):
+            if self.is_playing:
+                return None
+            draft_player = self.player.for_audition()
+            if hasattr(self, "_balances"):
+                draft_player.live_accompaniment_gain = self._balances[preset] / 100
+            return draft_player
+
+        return MixerDialog(self.root, self.theme, book, number, part, publish, audition_player=audition)
+
     def _open_lyrics(self, part=None):
         if self._lyric_editor and self._lyric_editor.winfo_exists():
             self._lyric_editor.lift()
@@ -4191,6 +4270,13 @@ class App:
             ln for ln in lines[: start_line - 1]
             if setting_pat.search(ln)
         ]
+        if "@mix" in content:
+            from src.core.mix import mix_lines, parse_mix
+            try:
+                header_lines.extend(mix_lines(parse_mix(content)))
+            except ValueError as error:
+                self.status_label.config(text=str(error))
+                return
         segment_lines = lines[start_line - 1 : end_line - 1]
         header = "\n".join(header_lines) + "\n\n" if header_lines else ""
         source = header + "\n".join(segment_lines)
@@ -4237,6 +4323,12 @@ class App:
 
     def _begin_audio(self, *, exporting: bool = False):
         """同一个 Player 同时只服务于一个播放、试听或导出任务。"""
+        if hasattr(self, "_mix_slider"):
+            from src.core.mix import parse_mix
+            try:
+                self._sync_mix_balance(parse_mix(self.text.get("1.0", "end-1c")).preset)
+            except ValueError:
+                pass  # Full validation reports the line and original error.
         self.player.prepare_playback()
         self.is_playing = True
         self._exporting = exporting
@@ -4246,7 +4338,8 @@ class App:
         self.btn_stop.config(state=tk.NORMAL)
         if hasattr(self, "_mix_slider"):
             self._mix_slider.state(["disabled"])
-        self._audio_export_menu.entryconfig(self._audio_export_index, state=tk.DISABLED)
+        for index in self._audio_export_indices:
+            self._audio_export_menu.entryconfig(index, state=tk.DISABLED)
         self.progress_var.set(0)
 
     def _play_with_progress(self, score: str, label: str, *, source: str | None = None, offset: int = 0):
@@ -4420,7 +4513,8 @@ class App:
         self.btn_stop.config(state=tk.DISABLED)
         if hasattr(self, "_mix_slider"):
             self._mix_slider.state(["!disabled"])
-        self._audio_export_menu.entryconfig(self._audio_export_index, state=tk.NORMAL)
+        for index in self._audio_export_indices:
+            self._audio_export_menu.entryconfig(index, state=tk.NORMAL)
         if self._progress_win:
             self._progress_win.close()
             self._progress_win = None

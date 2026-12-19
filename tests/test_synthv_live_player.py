@@ -12,7 +12,7 @@ from src.voice import lyrics_synth, synthv
 
 
 RATE = 8000
-SOLO = "\\lyrics{あ}{0}{sv:teto}{0}{100}\n& |1---|"
+SOLO = "// @mixer classic\n\\lyrics{あ}{0}{sv:teto}{0}{100}\n& |1---|"
 ACCOMPANIED = SOLO + "\n& |5---|"
 
 
@@ -58,7 +58,8 @@ def rig(monkeypatch, tmp_path):
 def test_editor_clock_and_local_mix(rig):
     engine, editor, device = rig
     engine.live_accompaniment_gain = 0.5
-    score = r"""\bpm{120}
+    score = r"""// @mixer classic
+\bpm{120}
 \lyrics{そ}{0}{sv:teto}{0}{85}
 \lyrics{ら}{1}{sv:gumi}{0}{45}
 \lyrics{し}{2}{5}{0}{100}

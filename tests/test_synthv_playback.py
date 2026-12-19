@@ -39,7 +39,8 @@ def backend(tmp_path, monkeypatch):
 
 
 def test_song_batches_singers_and_preserves_timing_and_gain(backend, monkeypatch):
-    text = r"""\bpm{120}
+    text = r"""// @mixer classic
+\bpm{120}
 \lyrics{あ/い}{0}{sv:teto}{0}{50}
 \lyrics{ら}{1}{sv:gumi}{0}{100}
 & |1 ~1 0 0|
@@ -79,7 +80,8 @@ def test_song_batches_singers_and_preserves_timing_and_gain(backend, monkeypatch
 
 
 def test_singers_can_alternate_on_one_part(backend, monkeypatch):
-    text = r"""\lyrics{あ}{0}{teto}
+    text = r"""// @mixer classic
+\lyrics{あ}{0}{teto}
 \lyrics{い}{0}{sv:gumi}{0}{100}
 \lyrics{う}{0}{5}
 \lyrics{え}{0}{sv:teto}{0}{100}
@@ -95,7 +97,8 @@ def test_singers_can_alternate_on_one_part(backend, monkeypatch):
 
 
 def test_narration_preserves_unfinished_lyrics_and_local_backing_balance(backend, monkeypatch):
-    score = r"""\lyrics{て/と}{0}{sv:teto}{0}{100}
+    score = r"""// @mixer classic
+\lyrics{て/と}{0}{sv:teto}{0}{100}
 & |1---|
 & |3---|
 
@@ -119,7 +122,8 @@ def test_narration_preserves_unfinished_lyrics_and_local_backing_balance(backend
 
 
 def test_narration_does_not_shift_second_synthv_section_twice(backend, monkeypatch):
-    score = r"""\lyrics{て}{0}{sv:teto}{0}{100}
+    score = r"""// @mixer classic
+\lyrics{て}{0}{sv:teto}{0}{100}
 & |1---|
 
 \tts{こんにちは}{ja}
