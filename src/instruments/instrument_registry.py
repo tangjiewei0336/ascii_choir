@@ -5,6 +5,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
+from zipfile import is_zipfile
 
 from src.utils.frozen_path import get_app_root
 
@@ -12,23 +13,52 @@ from src.utils.frozen_path import get_app_root
 SOUND_LIBRARY = get_app_root() / "sound_library"
 WAV_PATTERN = re.compile(r"German Concert D (\d{3}) 083\.wav", re.I)
 
-# 吉他四根弦及其音域（按弦从粗到细：a, d, g, b）
+# 旧音源按四个弦目录寻址。实录音源使用六根弦，最低弦可降调。
 GUITAR_STRINGS = ("a", "d", "g", "b")
+GUITAR_BANKS = {"guitar": "acoustic.zip", "guitar_electric": "electric.zip"}
+GUITAR_TUNING = (40, 45, 50, 55, 59, 64)
+RECORDED_RANGE = (33, 88)
 
 
-def _scan_instrument_range(lib_path: Path) -> tuple[int, int]:
-    """扫描目录中的 WAV，返回 (min_midi, max_midi)。无文件则返回 (0, 0)"""
-    if not lib_path.exists() or not lib_path.is_dir():
-        return 0, 0
-    midis: list[int] = []
+def guitar_bank_available(instrument: str) -> bool:
+    """Check the library without importing the audio engine in the editor."""
+    path = SOUND_LIBRARY / "shinyguitar" / GUITAR_BANKS[instrument]
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return _is_bank(path, st.st_size, st.st_mtime_ns)
+
+
+@lru_cache(maxsize=4)
+def _is_bank(path, size, modified):
+    return is_zipfile(path)
+
+
+def recorded_strings(midis: list[int]) -> dict[int, int]:
+    """Map pitches to strings 1–6, low to high, preferring the lowest fret."""
+    available = list(enumerate(GUITAR_TUNING, 1))
+    result = {}
+    for midi in sorted(set(midis), reverse=True):
+        if not RECORDED_RANGE[0] <= midi <= RECORDED_RANGE[1]:
+            continue
+        for number, pitch in reversed(available):
+            if (pitch <= midi or number == 1) and midi <= pitch + 24:
+                result[midi] = number
+                available.remove((number, pitch))
+                break
+    return result
+
+
+def _sample_keys(lib_path: Path) -> frozenset[int]:
+    """Keep the actual keys. A missing percussion sample cannot be interpolated."""
+    midis = set()
     for f in lib_path.iterdir():
         if f.is_file() and f.suffix.lower() == ".wav":
             m = WAV_PATTERN.match(f.name)
             if m:
-                midis.append(int(m.group(1)))
-    if not midis:
-        return 0, 0
-    return min(midis), max(midis)
+                midis.add(int(m.group(1)))
+    return frozenset(midis)
 
 
 @lru_cache(maxsize=1)
@@ -49,31 +79,23 @@ def get_all_instruments() -> dict[str, dict]:
         # 跳过 build 脚本输出目录、原始素材等
         if name in ("guitar_raw", "Musical Singal Notes") or name.startswith("."):
             continue
-        # 跳过鼓声库原始目录（需先运行 build_drums.py 生成 drums）
+        # 跳过旧版鼓声库的原始素材目录
         if name.startswith("16665__"):
             continue
+        samples = _sample_keys(item)
+        if not samples:
+            continue
+        lo, hi = min(samples), max(samples)
+        info = {"min_midi": lo, "max_midi": hi, "path": str(item.absolute()), "is_guitar_string": False}
         if name.startswith("guitar_string_"):
             # 吉他弦：单独记录，同时汇总到 guitar
             string_id = name.replace("guitar_string_", "")
-            if string_id in GUITAR_STRINGS:
-                lo, hi = _scan_instrument_range(item)
-                if lo > 0 or hi > 0:
-                    result[name] = {
-                        "min_midi": lo,
-                        "max_midi": hi,
-                        "path": str(item.absolute()),
-                        "is_guitar_string": True,
-                        "string_id": string_id,
-                    }
-        else:
-            lo, hi = _scan_instrument_range(item)
-            if lo > 0 or hi > 0:
-                result[name] = {
-                    "min_midi": lo,
-                    "max_midi": hi,
-                    "path": str(item.absolute()),
-                    "is_guitar_string": False,
-                }
+            if string_id not in GUITAR_STRINGS:
+                continue
+            info.update(is_guitar_string=True, string_id=string_id)
+        elif name == "drums":
+            info["keys"] = samples
+        result[name] = info
 
     # 汇总 guitar：四根弦的并集
     guitar_midis: list[int] = []
@@ -100,7 +122,7 @@ def invalidate_instruments_cache() -> None:
     get_all_instruments.cache_clear()
 
 
-def can_play_note(instrument: str, midi: int) -> bool:
+def can_play_note(instrument: str, midi: int, *, recorded=False) -> bool:
     """
     判断给定乐器能否弹奏单个音符。
     instrument: 乐器名（如 "violin", "guitar", "guitar_string_a"）
@@ -108,7 +130,11 @@ def can_play_note(instrument: str, midi: int) -> bool:
     返回: 若该乐器音域包含 midi 则 True
     """
     instruments = get_all_instruments()
+    if instrument == "drums":
+        return midi in instruments.get("drums", {}).get("keys", ())
     if instrument == "guitar":
+        if recorded:
+            return RECORDED_RANGE[0] <= midi <= RECORDED_RANGE[1]
         # 吉他：任一根弦能弹即可
         for s in GUITAR_STRINGS:
             key = f"guitar_string_{s}"
@@ -128,7 +154,7 @@ def can_play_note(instrument: str, midi: int) -> bool:
     return False
 
 
-def can_play_chord(instrument: str, midi_list: list[int]) -> bool:
+def can_play_chord(instrument: str, midi_list: list[int], *, recorded=False) -> bool:
     """
     判断给定乐器能否弹奏和弦（多个同时音符）。
     普通乐器：每个音都在音域内即可。
@@ -139,7 +165,13 @@ def can_play_chord(instrument: str, midi_list: list[int]) -> bool:
         return True
     instruments = get_all_instruments()
 
+    if instrument == "drums":
+        keys = instruments.get("drums", {}).get("keys", ())
+        return all(m in keys for m in midi_list)
+
     if instrument == "guitar":
+        if recorded:
+            return len(recorded_strings(midi_list)) == len(set(midi_list))
         return select_guitar_strings_for_chord(midi_list) is not None
 
     if instrument.startswith("guitar_string_"):

@@ -8,9 +8,10 @@ from random import Random
 import numpy as np
 from scipy import signal
 
-from src.audio import dsp
+from src.audio import dsp, guitar as strings
 from src.core.mix import TrackMix
 from src.core.scheduler import ScheduledNote
+from src.instruments.drum_kit import KIT
 
 
 @dataclass(frozen=True)
@@ -21,44 +22,45 @@ class Attack:
     beat: int
     # Next hit in a mutually exclusive percussion family, relative to this onset.
     next_hit: dict[str, int] | None = None
+    picks: dict[int, strings.Pick] | None = None
 
 
 def _family(midi):
-    if midi in (35, 36):
-        return "kick"
-    if midi in (37, 38, 39, 40):
-        return "snare"
-    if midi in (42, 44, 46):
-        return "hat"
-    if midi in (49, 51, 52, 53, 55, 57, 59):
-        return "crash"
-    return "tom"
+    return KIT[midi].family if midi in KIT else "perc"
 
 
 def choke_times(attacks):
-    """Open hats yield to the next hat, but a kick must never choke a cymbal."""
+    """Only connected articulations stop each other. A ride must not choke a crash."""
     upcoming = {}
     for hit in reversed(attacks):
         if hit.next_hit is None:
             continue
-        for key in {_family(m) for m in hit.note.midis}:
-            if key in upcoming:
-                hit.next_hit[key] = upcoming[key] - hit.frame
-            upcoming[key] = hit.frame
+        if any(m in (42, 44, 46) for m in hit.note.midis):
+            if "hat" in upcoming:
+                hit.next_hit["hat"] = upcoming["hat"] - hit.frame
+            upcoming["hat"] = hit.frame
+        if 81 in hit.note.midis and "triangle" in upcoming:
+            hit.next_hit["triangle"] = upcoming["triangle"] - hit.frame
+        if 80 in hit.note.midis:
+            upcoming["triangle"] = hit.frame
 
 
 def _percussion(key, midi, next_hit, settings, offbeat):
     if key == "kick":
         return .131, .127, 0, 0, settings.kick
     if key == "snare":
-        return .24, .10, 0, 50, settings.snare
+        return .24, .10, 0, 50, settings.snare - (6. if midi == 40 else 0.)
     if key == "hat":
         if midi == 46:
-            return min(.38, next_hit), .038 if next_hit < .23 else .17, 27, 52, settings.cymbal + 1.1
+            return min(.62, next_hit), .026 if next_hit < .62 else .21, 27, 52, settings.cymbal + 1.1
         return .125, .075, 27, 52, settings.cymbal + (2.3 if offbeat else 3.8)
     if key == "crash":
-        return (min(.65, next_hit + .015), min(.67, max(.16, .75 * next_hit)),
-                -48 if midi == 49 else 50, 75, settings.cymbal - .5)
+        pan = {49: -48, 52: -35, 55: -14, 57: 48}.get(midi, 37)
+        return .65, .67, pan, 75, settings.cymbal - .5
+    if key == "perc":
+        if midi == 81:
+            return min(.65, next_hit), .024 if next_hit < .65 else .65, 0, 65, settings.perc
+        return .65, .47, 0, 65, settings.perc
     pos = {41: 45, 43: 35, 45: 20, 47: 0, 48: -12, 50: -36}.get(midi, 0)
     return .22, .19, pos, 38, settings.tom
 
@@ -130,16 +132,22 @@ def _ramp(audio, begin, hold, release, attack):
         audio[pos:] *= (.5 + .5 * np.cos(math.pi * phase))[:, None]
 
 
-def instrument_bus(player, hits: list[Attack], settings: TrackMix, start, stop, classic=False):
+def instrument_bus(player, hits: list[Attack], settings: TrackMix, start, stop, classic=False, *, bank=None):
     """One track and instrument within [start, stop), in music frames."""
     rate = player.sample_rate
     inst = hits[0].note.instrument
     guitar = inst == "guitar_electric"
     bass = inst == "bass_electric"
     drums = inst == "drums"
+    if bank is None and inst in strings.BANKS and settings.guitar == "shiny":
+        bank = strings.bank_for(inst)
+    if bank and hits[0].picks is None:
+        hits = list(hits)
+        strings.plan_picks(hits, rate)
     bus = np.zeros((stop-start, 2), dtype='f')
     step = max(1, round(rate / 400))
     fast = np.zeros(1 + len(bus)//step, 'f') if guitar and settings.tone else None
+    drive = np.zeros(1 + len(bus)//step, 'f') if guitar and bank else None
     reinforcement = np.zeros(len(bus), 'f') if bass and settings.body else None
     for hit in hits:
         if player._stop_requested:
@@ -150,24 +158,35 @@ def instrument_bus(player, hits: list[Attack], settings: TrackMix, start, stop, 
         offbeat = round(hit.beat * 2) % 2 == 1
         keys = sorted(note.midis, reverse=offbeat) if settings.strum else note.midis
         accent = (.65 if hit.beat == 0 else -.85 if offbeat else .12) + rng.uniform(-.4, .4)
+        if bank:
+            accent *= 1.55
         gap = min(settings.strum * rate / 1000 * (1 + amount * rng.uniform(-.25, .25)),
                   hit.frames * .30 / max(1, len(keys) - 1))
         for j, midi in enumerate(keys):
-            samples = player._load_wav(midi, inst, note.midis if len(keys) > 1 else None, stereo=True)
-            if samples is None:
-                raise RuntimeError(f"音色 {inst} 没有 MIDI {midi} 的采样。")
-            if samples.ndim == 1:
-                samples = np.repeat(samples[:, None], 2, axis=1)
-            offset = round(gap * j)
+            spacing = j + amount * rng.uniform(-.16, .16) if bank and 0 < j < len(keys)-1 else j
+            offset = round(gap * spacing)
             at = hit.frame + offset
             hold = max(1, hit.frames - offset)
             release = round(settings.release * rate / 1000)
             attack = round(settings.attack * rate / 1000)
             level = note.volume
             cents = 0
+            pick = hit.picks.get(midi) if bank and hit.picks else None
+            samples = None
+            if pick:
+                velocity = level * dsp.gain(amount * (accent - .12 * j))
+                samples, attack, release = strings.pluck(
+                    bank, midi, pick, rate, velocity, amount, offbeat, hold, attack, release)
+            if samples is None:
+                pick = None
+                samples = player._load_wav(midi, inst, note.midis if len(keys) > 1 else None, stereo=True)
+                if samples is None:
+                    raise RuntimeError(f"音色 {inst} 没有 MIDI {midi} 的采样。")
+            if samples.ndim == 1:
+                samples = np.broadcast_to(samples[:, None], (len(samples), 2))
             if drums:
                 family = _family(midi)
-                following = (hit.next_hit or {}).get(family, rate * 3) / rate
+                following = (hit.next_hit or {}).get("triangle" if midi == 81 else family, rate * 3) / rate
                 body, decay, pan, width, db = _percussion(family, midi, following, settings, offbeat)
                 if not classic and release:
                     hold = round(rate * min(body, settings.release / 1000))
@@ -179,15 +198,20 @@ def instrument_bus(player, hits: list[Attack], settings: TrackMix, start, stop, 
                 level *= dsp.gain(amount * (accent - .12 * j + rng.uniform(-.16, .16)))
                 if guitar:
                     if amount:
-                        delay = round(rate * amount * (.002 * (note.part_index % 2) + rng.uniform(0, .0016)))
+                        spread = .004 if pick and len(keys) == 1 else .0016
+                        delay = round(rate * amount * (.002 * (note.part_index % 2) + rng.uniform(0, spread)))
                         delay = min(delay, hold // 6)
                         at += delay
                         hold -= delay
-                        cents = amount * (rng.randint(-2, 1) + (2 if note.part_index % 2 == 0 else -1))
+                        if not pick:
+                            cents = amount * (rng.randint(-2, 1) + (2 if note.part_index % 2 == 0 else -1))
                     if hit.frames <= .18 * rate:
                         release = round(release * .59)
                 if bass and settings.body:
                     samples = samples[round(rate * (.007 if midi <= 44 else .003)):]
+                if pick and pick.lift and j == 0 and settings.palm < 100:
+                    strings.add_lift(bus, bank, midi, pick.take, rate, at + hold - start,
+                                     release, level * (1 - settings.palm / 100))
             begin = max(start - at, 0)
             loop = settings.sustain and (guitar or bass) and len(samples) >= 3 * rate and hold > 2.38 * rate
             end = min(hold + release, stop - at)
@@ -197,12 +221,16 @@ def instrument_bus(player, hits: list[Attack], settings: TrackMix, start, stop, 
                 continue
             if loop:
                 wav = _sustain(samples, begin, end, cents, rate, midi, settings.sustain) * np.float32(level)
+            elif pick and guitar and len(keys) == 1:
+                wav = strings.lead(samples, begin, end, rate, hold, pick, amount) * np.float32(level)
             else:
                 wav = _read_pitch(samples, begin, end, cents) * np.float32(level)
             if not len(wav):
                 continue
+            if pick and settings.palm:
+                strings.palm_mute(wav, bank, pick, rate, begin, level, settings.palm)
             d = note.distortion
-            if d and (guitar or bass):
+            if d and (guitar or bass) and drive is None:
                 wav = np.tanh(wav * np.float32((1 + 3 * d) * (1 + 14 * d)))
             if drums:
                 wav = dsp.stereo(wav, pan, width)
@@ -213,11 +241,16 @@ def instrument_bus(player, hits: list[Attack], settings: TrackMix, start, stop, 
                     elif family == "kick":
                         wav = dsp.bell(dsp.filt(wav, rate, 33), rate, 108, 1., 1.5)
                     else:
-                        wav = dsp.filt(wav, rate, 45 if family == "tom" else 310)
+                        # Filtering out the low mids is useful on cymbals, but
+                        # removes most of a conga or timbale's fundamental.
+                        wav = dsp.filt(wav, rate, 310 if family in ("hat", "crash") else 45)
             _ramp(wav, begin, hold, release, attack)
             a = at + begin - start
             b = a + len(wav)
             bus[a:b] += wav
+            if drive is not None and d:
+                region = drive[a//step:b//step+1]
+                np.maximum(region, d, out=region)
             if reinforcement is not None and midi < 135:
                 t = np.arange(begin, begin + len(wav), dtype='f') / rate
                 layer = _bass_layer(midi, t, level * settings.body * .00146)
@@ -229,13 +262,15 @@ def instrument_bus(player, hits: list[Attack], settings: TrackMix, start, stop, 
                 np.maximum(region, min(1., (.50 - hit.frames / rate) / .26), out=region)
 
     if guitar:
-        bus = dsp.guitar_bus(bus, rate, settings, fast)
+        bus = dsp.guitar_bus(bus, rate, settings, fast, drive)
     else:
         if reinforcement is not None:
             bus = dsp.filt(bus, rate, 104)
             bus = dsp.bell(dsp.bell(bus, rate, 145, 1.85, 2.95), rate, 233, 1.08, -2.)
         elif not classic and inst == "grand_piano":
             bus = dsp.filt(bus, rate, 61)
+        elif bank:
+            bus = dsp.acoustic_body(bus, rate, settings.tone)
         bus = dsp.compress(bus, rate, settings.comp, -27 if bass else -23)
         if reinforcement is not None:
             bus += reinforcement[:, None]

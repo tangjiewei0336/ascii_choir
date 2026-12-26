@@ -55,6 +55,7 @@ def test_sparse_roundtrip_preserves_user_metadata_and_bar_positions():
 @pytest.mark.parametrize("line", [
     "@mixer drive", "@mix 0 unknown=1", "@mix 0 gain=nan", "@mix 0 send=inf",
     "@mix 2 pan=101", "@mix 1 attack=-1", "@mix -1 solo=1", "@mix 1 mute=10", "@mix 1 style=slow",
+    "@mix 1 guitar=invalid", "@mix 1 palm=101",
 ])
 def test_invalid_draft_reports_original_line(line):
     source = "// intro\n// " + line + "\n& |1---|"

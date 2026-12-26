@@ -24,6 +24,10 @@ INSTRUMENT_TO_PROGRAM: dict[str, int] = {
     "tenor_sax": 66,
     "bass": 32,
     "guitar": 25,
+    "guitar_string_a": 25,
+    "guitar_string_d": 25,
+    "guitar_string_g": 25,
+    "guitar_string_b": 25,
     "guitar_electric": 27,
     "bass_electric": 33,
     "drums": 0,  # 鼓用 channel 9，program 忽略
@@ -48,7 +52,8 @@ def _merge_continuation_notes(notes: list) -> list:
             merged = False
             for i in range(len(result) - 1, -1, -1):
                 start, end, midis, vel, inst, part = result[i]
-                if abs(end - n.start_time) < 1e-6 and midi in midis and part == n.part_index:
+                if (abs(end - n.start_time) < 1e-6 and midi in midis and part == n.part_index
+                        and inst == getattr(n, "instrument", "grand_piano")):
                     result[i] = (start, n.start_time + n.duration, midis, vel, inst, part)
                     merged = True
                     break
@@ -85,24 +90,28 @@ def export_score_to_midi(
     if not notes:
         return None, "曲目为空，无法导出 MIDI"
 
-    bpm = score.settings.bpm
+    numerator = score.settings.beat_numerator
+    denominator = score.settings.beat_denominator
+    if score.settings.no_bar_check or denominator < 1 or denominator & (denominator - 1):
+        numerator, denominator = 4, 4
+    bpm = score.settings.bpm * 4 / denominator
     tempo = bpm2tempo(bpm)
     beats_per_second = bpm / 60.0
-    seconds_to_ticks = lambda s: int(s * beats_per_second * ticks_per_beat)
+    def seconds_to_ticks(seconds):
+        return round(seconds * beats_per_second * ticks_per_beat)
 
     merged = _merge_continuation_notes(notes)
-    # 按 part_index 分组，同 part 同 instrument 的放同一 track
-    parts: dict[int, list] = {}
+    # 同一声部可在后续篇章换成鼓。鼓必须独立走 MIDI 通道 10。
+    parts: dict[tuple[int, bool], list] = {}
     for start, end, midis, vel, inst, part_idx in merged:
-        if part_idx not in parts:
-            parts[part_idx] = []
-        parts[part_idx].append((start, end, midis, vel, inst))
+        parts.setdefault((part_idx, inst == "drums"), []).append((start, end, midis, vel, inst))
 
     mid = MidiFile(type=1, ticks_per_beat=ticks_per_beat)
 
     # Track 0: tempo + key_signature（保留调性，roundtrip 时主旋律正确还原）
     tempo_track = MidiTrack()
     tempo_track.append(MetaMessage("set_tempo", tempo=tempo, time=0))
+    tempo_track.append(MetaMessage("time_signature", numerator=numerator, denominator=denominator, time=0))
     try:
         from src.core.parser import _tonality_to_semitones
         offset = _tonality_to_semitones(getattr(score.settings, "tonality", "0"))
@@ -113,12 +122,10 @@ def export_score_to_midi(
     tempo_track.append(MetaMessage("end_of_track", time=0))
     mid.tracks.append(tempo_track)
 
-    for part_idx in sorted(parts.keys()):
-        part_notes = parts[part_idx]
+    for (part_idx, is_drums), part_notes in sorted(parts.items()):
         track = MidiTrack()
         # 取该 part 第一个音符的乐器
         inst = part_notes[0][4] if part_notes else "grand_piano"
-        is_drums = inst == "drums"
         # 鼓固定 channel 9，其他 part 分配 0-8, 10-15
         if is_drums:
             channel = 9
@@ -129,17 +136,19 @@ def export_score_to_midi(
         track.append(Message("program_change", program=program, channel=channel, time=0))
 
         # 收集该 part 所有音符，按时间排序
-        events: list[tuple[float, str, int, int]] = []  # (time, 'on'|'off', note, velocity)
+        events: list[tuple[int, str, int, int]] = []  # (tick, 'on'|'off', note, velocity)
         for start, end, midis, vel, _ in part_notes:
+            on = seconds_to_ticks(start)
+            off = max(on + 1, seconds_to_ticks(end))
             for m in midis:
                 if 0 <= m <= 127:
-                    events.append((start, "on", m, vel))
-                    events.append((end, "off", m, 0))
-        events.sort(key=lambda x: (x[0], 0 if x[1] == "on" else 1))
+                    events.append((on, "on", m, vel))
+                    events.append((off, "off", m, 0))
+        # Release the previous hit before retriggering the same note on the same tick.
+        events.sort(key=lambda x: (x[0], x[1] == "on"))
 
         last_tick = 0
-        for t, kind, note, vel in events:
-            tick = seconds_to_ticks(t)
+        for tick, kind, note, vel in events:
             delta = max(0, tick - last_tick)
             last_tick = tick
             if kind == "on":

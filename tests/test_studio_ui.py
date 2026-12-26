@@ -736,6 +736,157 @@ def test_mixer_draft_cancel_preset_undo_and_preview_snapshot(editor):
     assert app.text.get("1.0", "end-1c") == source
 
 
+def test_mixer_guitar_source_switch_inherits_defaults_and_keeps_manual_edits(editor):
+    app = editor
+    app.current_file_path = None
+    app._load_sample("& [guitar_electric]|1 2 3 4|\n& [guitar]|5---|\n& |1---|")
+    app._update_preview()
+    panel = app._on_mixer()
+    panel._select(0)
+
+    def change_source(index):
+        combo = next(widget for row in panel.play_tab.winfo_children()
+                     for widget in row.winfo_children() if widget.winfo_class() == "TCombobox")
+        combo.current(index)
+        combo.event_generate("<<ComboboxSelected>>")
+        app.root.update()
+
+    assert "palm" in panel._controls and panel._controls["drive"][0].get() == "63"
+    panel._controls["pan"][0].set("-30")
+    change_source(1)
+    assert "palm" not in panel._controls and panel._controls["drive"][0].get() == "80"
+    panel._update_control("drive", 12)
+    panel._reset_one("drive")
+    assert panel.draft.tracks == {0: {"guitar": "original", "pan": -30}}
+    change_source(0)
+    assert panel.draft.tracks == {0: {"pan": -30}}
+    panel._controls["palm"][0].set("48")
+    assert panel._commit()
+    panel._select(1)
+    assert "tone" in panel._controls and "drive" not in panel._controls
+    change_source(1)
+    assert "tone" not in panel._controls and "palm" not in panel._controls
+    panel._select(2)
+    assert "palm" not in panel._controls and "tone" not in panel._controls
+    panel.save()
+    app._update_preview()
+    assert app._preview.document.score.mix.tracks == {
+        0: {"pan": -30, "palm": 48}, 1: {"guitar": "original"}}
+
+
+def test_instrument_dialog_receives_the_active_guitar_settings(editor, monkeypatch):
+    from src.instruments import instrument_dialog
+
+    app = editor
+    app.current_file_path = None
+    app._load_sample("// @mix 1 palm=58\n& |1---|\n& [guitar_electric]|1 2 3 4|")
+    app._update_preview()
+    app.text.mark_set("insert", "3.23")
+    opened = []
+    monkeypatch.setattr(instrument_dialog, "show_instrument_dialog",
+                        lambda root, **options: opened.append(options))
+    app._on_instrument_panel()
+    assert opened[0]["part"] == 1 and opened[0]["mix"].tracks[1]["palm"] == 58
+
+
+def test_drum_palette_auditions_every_key_and_compensates_for_the_active_octave(editor, monkeypatch):
+    from tkinter import ttk
+    from src.instruments.drum_kit import KIT
+    from src.instruments.instrument_registry import midi_to_simplified_notation
+
+    app, root = editor, editor.root
+    app.current_file_path = None
+    source = "\\tonality{D}\n& [drums][15vb]|0---|"
+    app._load_sample(source)
+    app._update_preview()
+    app.text.mark_set("insert", "2.16")
+    heard = []
+    monkeypatch.setattr(app, "_preview_bar", heard.append)
+
+    def children(parent, kind):
+        for child in parent.winfo_children():
+            if isinstance(child, kind):
+                yield child
+            yield from children(child, kind)
+
+    def palette():
+        existing = set(root.winfo_children())
+        app._on_instrument_panel()
+        dialog, = (w for w in root.winfo_children() if w not in existing and isinstance(w, tk.Toplevel))
+        dialog.attributes("-alpha", 0)
+        root.update()
+        tree, = children(dialog, ttk.Treeview)
+        tree.selection_set(next(i for i in tree.get_children() if "drums" in tree.item(i, "tags")))
+        root.update()
+        tabs, = children(dialog, ttk.Notebook)
+        assert len(tabs.tabs()) == 2
+        buttons = {}
+        for tab in tabs.tabs():
+            tabs.select(tab)
+            root.update()
+            for button in children(root.nametowidget(tab), ttk.Button):
+                assert button.winfo_ismapped() and button.instate(["!disabled"])
+                assert button.winfo_rooty() + button.winfo_height() <= dialog.winfo_rooty() + dialog.winfo_height()
+                buttons[int(button.cget("text").split("·")[-1])] = button
+        return dialog, buttons
+
+    dialog, buttons = palette()
+    try:
+        assert buttons.keys() == KIT.keys()
+        listen_only, = children(dialog, ttk.Checkbutton)
+        listen_only.invoke()
+        for midi, button in buttons.items():
+            button.invoke()
+            assert heard[-1].score.sections[0][0].bars[0].events[0].midi == midi
+        assert app.text.get("1.0", "end-1c") == source
+        listen_only.invoke()
+        buttons[36].invoke()
+        assert app.text.get("1.0", "end-1c") == source.replace("|0", "|1 0")
+    finally:
+        dialog.destroy()
+
+    app._load_sample("& [8vb]([drums]|0---|)")
+    app._update_preview()
+    app._toggle_measure_editor()
+    root.update()
+    dialog, buttons = palette()
+    try:
+        entry = app._measure_editor.rows[0].entry
+        entry.selection_range(0, "end")
+        buttons[56].invoke()
+        assert entry.get().strip() == midi_to_simplified_notation(56, -12)
+        assert heard[-1].score.sections[0][0].bars[0].events[0].midi == 56
+        entry.delete(0, "end")
+        entry.insert(0, "0---")
+    finally:
+        dialog.destroy()
+        app._toggle_measure_editor()
+
+
+def test_import_autowrap_keeps_drum_mapping_in_every_section(editor, monkeypatch, tmp_path):
+    from src.audio.export_midi import export_score_to_midi
+    from src.core.parser import parse
+    from src.core.scheduler import schedule
+    from src.core.validator import validate
+    from src.instruments.drum_kit import KIT
+    from src.instruments.instrument_registry import midi_to_simplified_notation
+
+    keys = sorted(KIT)
+    tokens = [midi_to_simplified_notation(m) for m in keys] + ["0"] * 3
+    bars = [" ".join(tokens[i:i+4]) for i in range(0, len(tokens), 4)]
+    score = parse("\\tonality{D}\n& [drums] | " + " | ".join(bars) + " |")
+    path, error = export_score_to_midi(score, tmp_path / "kit.mid")
+    assert not error
+    monkeypatch.setattr(editor, "workspace_root", tmp_path)
+    monkeypatch.setattr(gui.filedialog, "askopenfilename", lambda **kw: path)
+    monkeypatch.setattr(gui, "show_error_detail", lambda root, title, message, tb: pytest.fail(tb))
+    editor._on_import_midi()
+    source = (tmp_path / "kit.choir").read_text(encoding="utf-8")
+    imported, errors = validate(source)
+    assert not errors
+    assert [n.midis[0] for n in schedule(imported) if n.instrument == "drums" and n.midis] == keys
+
+
 def test_mixer_operates_on_measure_draft_and_keeps_legacy_balance(editor):
     app = editor
     app.current_file_path = None

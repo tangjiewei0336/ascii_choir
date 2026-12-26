@@ -9,7 +9,7 @@ from src.core.parser import (
     _strip_comments, parse,
 )
 from src.instruments.instrument_registry import midi_to_note_name
-from src.utils.bar_utils import _source_sections, score_ranges
+from src.utils.bar_utils import _source_sections, drum_octave_offset, score_ranges
 from src.utils.i18n import _
 from src.utils.track_visibility import hidden_tracks, visibility_mapping
 
@@ -212,6 +212,12 @@ class BarBook:
         return Cell(melody, tuple(pitches), tuple(words), sum(e.duration_beats for e in bar.events),
                     0 if settings.no_bar_check else settings.beat_numerator, self.voice(key), events)
 
+    def drum_offset(self, number, part, typed):
+        """Keep octave tags from outside the editable portion of the bar."""
+        si, bi = self.bars[number - 1]
+        start, _end = self._bounds((si, part, bi))
+        return drum_octave_offset(self.source[self.lines[si][part].start:start] + typed)
+
     def cell(self, number, part, melody=None):
         si, bi = self.bars[number - 1]
         key = si, part, bi
@@ -224,7 +230,10 @@ class BarBook:
         # Parse a single voice for live feedback, retaining octave scopes, ties and chord tags.
         line = self.lines[si][part]
         settings = self.score.section_settings[si]
-        header = rf"\tonality{{{settings.tonality}}}\beat{{{settings.beat_numerator}/{settings.beat_denominator}}}"
+        # The edited section may inherit [drums] from a preceding section.
+        drum = self.score.section_part_instruments[si].get(part) == "drums"
+        key_name = "0" if drum else settings.tonality
+        header = rf"\tonality{{{key_name}}}\beat{{{settings.beat_numerator}/{settings.beat_denominator}}}"
         fragment = self.source[line.start:a] + melody + self.source[b:line.end]
         if r"\define{" in self.source or (si and re.search(r"\b8\b", fragment)):
             trial = parse(self.source[:a] + melody + self.source[b:], previous=self.score)

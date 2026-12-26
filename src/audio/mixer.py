@@ -14,7 +14,7 @@ import os
 import numpy as np
 from scipy import ndimage
 
-from src.audio import dsp
+from src.audio import dsp, guitar
 from src.audio.performance import Attack, choke_times, instrument_bus
 from src.core.mix import track_roles
 from src.core.parser import SYNTHV_VOICES
@@ -93,6 +93,7 @@ class Ensemble:
         self.roles = track_roles(score)
         self.active = set().union(*self.roles.values())
         self.settings = {}
+        self.guitar_banks = {}
         self.sv = self.plan.synthv_tracks()
         self.live = []
         self.gain = player.live_accompaniment_gain if self.sv else 1.
@@ -116,10 +117,12 @@ class Ensemble:
                     beat = round(note.start_time * settings.bpm / 60, 5) % settings.beat_numerator
                     self.attacks[note.part_index, note.instrument].append(
                         Attack(at, length, note, beat, {} if note.instrument == "drums" else None))
-        for (_, inst), events in self.attacks.items():
+        for (part, inst), events in self.attacks.items():
             events.sort(key=lambda hit: hit.frame)
             if inst == "drums":
                 choke_times(events)
+            elif inst in guitar.BANKS and self.config(part, inst).guitar == "shiny":
+                guitar.plan_picks(events, self.rate)
         self.boundaries = sorted(self.boundaries)
         self.arrangement = self._arrangement()
 
@@ -129,7 +132,12 @@ class Ensemble:
     def config(self, part, inst):
         key = part, inst
         if key not in self.settings:
-            self.settings[key] = self.mix.resolve(part, inst, self.roles.get(inst, []))
+            available = True
+            if inst in guitar.BANKS and self.mix.guitar_source(part) == "shiny":
+                self.guitar_banks[key] = guitar.bank_for(inst)
+                available = self.guitar_banks[key] is not None
+            self.settings[key] = self.mix.resolve(part, inst, self.roles.get(inst, []),
+                                                  guitar_available=available)
         return self.settings[key]
 
     def check(self):
@@ -265,7 +273,8 @@ class Ensemble:
             tail = round(rate * opt.release * (.0025 if inst == "drums" else .001))
             hits = [hit for hit in notes if boundary <= hit.frame < end and hit.frame + hit.frames + tail > start]
             if hits:
-                route(instrument_bus(self.player, hits, opt, start, end, self.classic), opt, inst)
+                bank = self.guitar_banks.get((part, inst))
+                route(instrument_bus(self.player, hits, opt, start, end, self.classic, bank=bank), opt, inst)
         self.check()
         if space.any():
             mix += dsp.room(space, rate) * self.wet

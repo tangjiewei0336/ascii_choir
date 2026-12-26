@@ -12,6 +12,27 @@ from src.core.scheduler import bar_intervals, schedule_segments
 from src.core.validator import _build_stripped_to_raw_mapping
 
 
+def drum_octave_offset(prefix: str) -> int:
+    """Semitones in effect at the caret, even in a partially typed bar.
+
+    Drum IDs ignore key signatures but do follow octave markings. Plain
+    markers persist within the part and scoped ones end at their matching ).
+    """
+    source = re.split(r"\n[ \t]*\n|&", _strip_comments(prefix))[-1]
+    shifts = {"8va": 12, "8vb": -12, "15va": 24, "15vb": -24}
+    offset, stack = 0, []
+    for match in re.finditer(r"\[(8va|8vb|15va|15vb)\](\s*\()?|[()]", source, re.I):
+        if match[1]:
+            if match[2]:
+                stack.append(offset)
+            offset += shifts[match[1].lower()]
+        elif match[0] == "(":
+            stack.append(offset)
+        elif stack:
+            offset = stack.pop()
+    return offset
+
+
 def _pipe_positions_at_depth_zero(line: str) -> list[int]:
     """作用域圆括号内的 | 仍为小节线，方括号内的 | 不计。"""
     positions = []

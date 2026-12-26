@@ -129,7 +129,11 @@ class TTSEvent:
 
 
 # [cello][guitar] 等乐器标记：对当前行及后续篇章同一声部生效
-VALID_INSTRUMENT_TAGS = {"grand_piano", "piano", "violin", "cello", "trumpet", "clarinet", "oboe", "alto_sax", "tenor_sax", "bass", "guitar", "drums", "guitar_electric", "bass_electric"}
+VALID_INSTRUMENT_TAGS = {
+    "grand_piano", "piano", "violin", "cello", "trumpet", "clarinet", "oboe",
+    "alto_sax", "tenor_sax", "bass", "guitar", "drums", "guitar_electric", "bass_electric",
+    "guitar_string_a", "guitar_string_d", "guitar_string_g", "guitar_string_b",
+}
 
 
 def _strip_instrument_tag(line: str) -> tuple[str, Optional[str]]:

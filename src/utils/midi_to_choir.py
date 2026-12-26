@@ -9,6 +9,7 @@ MIDI -> ASCII Choir (.choir) converter.
 from __future__ import annotations
 
 import argparse
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
@@ -17,7 +18,9 @@ from typing import Optional
 
 from mido import MidiFile
 
-from src.instruments.instrument_registry import get_all_instruments, midi_to_simplified_notation
+from src.instruments.instrument_registry import (
+    can_play_chord, get_all_instruments, guitar_bank_available, midi_to_simplified_notation,
+)
 
 
 @dataclass
@@ -457,7 +460,7 @@ def _build_line(
         bars[bar_idx] = filled
 
     # Compute number of bars
-    num_bars = int((total_beats + beats_per_bar - 1) // beats_per_bar) if total_beats > 0 else 1
+    num_bars = max(1, math.ceil(total_beats / beats_per_bar))
     num_bars = max(num_bars, max(bars.keys()) + 1) if bars else 1
 
     # Encode each bar
@@ -476,11 +479,35 @@ def _build_line(
     return " ".join(result_tokens)
 
 
+def _drum_line(events: list[NoteEvent], meter: int, total_beats: Fraction) -> list[str]:
+    """Notate hits by onset. MIDI gate lengths don't divide a kit into separate voices."""
+    beats = defaultdict(list)
+    for hit in events:
+        beats[int(hit.start_beat)].append(hit)
+    tokens = []
+    for beat in range(math.ceil(total_beats / meter) * meter):
+        if beat % meter == 0:
+            tokens.append("|")
+        hits = beats[beat]
+        if not hits:
+            tokens.append("0")
+            continue
+        # One tuplet per subdivided beat, including rests. Use the smallest
+        # exact grid for straight time/swing, bound its size for live MIDI.
+        slots = min(48, math.lcm(*(hit.start_beat.denominator for hit in hits)))
+        cells = [set() for _ in range(slots)]
+        for hit in hits:
+            index = min(slots - 1, round((hit.start_beat - beat) * slots))
+            cells[index].update(hit.midis)
+        symbols = " ".join(_chord_str(sorted(cell), 0) for cell in cells)
+        tokens.append(symbols if slots == 1 else f"({symbols}){slots}")
+    return tokens + ["|"]
+
+
 def _collect_notes(mid: MidiFile):
     ticks_per_beat = mid.ticks_per_beat
     notes_by_channel: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
     # 同一 (channel, note) 可重叠：用队列存储多个 note_on 的 start，note_off 时配对最早的（FIFO）
-    active: dict[tuple[int, int], list[int]] = defaultdict(list)
     program_by_channel: dict[int, int] = {}
     tempo = None
     time_sig = None
@@ -488,6 +515,7 @@ def _collect_notes(mid: MidiFile):
 
     for track in mid.tracks:
         abs_tick = 0
+        active: dict[tuple[int, int], list[int]] = defaultdict(list)
         for msg in track:
             abs_tick += msg.time
             if msg.type == "set_tempo" and tempo is None:
@@ -498,14 +526,14 @@ def _collect_notes(mid: MidiFile):
                 key_sig = msg.key
             elif msg.type == "program_change":
                 program_by_channel[msg.channel] = msg.program
+            elif msg.type in ("note_on", "note_off") and msg.channel == 9:
+                # GM percussion is triggered at note_on. Some devices send a
+                # same-tick note_off, or none at all. Do not lose those hits.
+                if msg.type == "note_on" and msg.velocity > 0:
+                    notes_by_channel[9].append((abs_tick, abs_tick, msg.note))
             elif msg.type == "note_on" and msg.velocity > 0:
                 active[(msg.channel, msg.note)].append(abs_tick)
-            elif msg.type == "note_off":
-                stack = active[(msg.channel, msg.note)]
-                start = stack.pop(0) if stack else None
-                if start is not None and abs_tick > start:
-                    notes_by_channel[msg.channel].append((start, abs_tick, msg.note))
-            elif msg.type == "note_on" and msg.velocity == 0:
+            elif msg.type in ("note_off", "note_on"):
                 stack = active[(msg.channel, msg.note)]
                 start = stack.pop(0) if stack else None
                 if start is not None and abs_tick > start:
@@ -519,8 +547,10 @@ def _program_to_instrument(program: int, is_drum: bool) -> str:
         return "drums"
     if 0 <= program <= 7:
         return "grand_piano"
-    if 24 <= program <= 31:
+    if 24 <= program <= 25:
         return "guitar"
+    if 26 <= program <= 31:
+        return "guitar_electric"
     if 32 <= program <= 39:
         return "bass_electric"
     if 40 <= program <= 51:
@@ -771,7 +801,7 @@ def midi_to_choir_text(mid_path: Path) -> str:
     mid = MidiFile(mid_path)
     notes_by_channel, program_by_channel, tempo, time_sig, key_sig, ticks_per_beat = _collect_notes(mid)
 
-    all_pitches = [m for ch in notes_by_channel for _, _, m in notes_by_channel[ch]]
+    all_pitches = [m for ch, notes in notes_by_channel.items() if ch != 9 for _, _, m in notes]
     key_info = _parse_key_signature(key_sig) or _infer_key_from_pitches(all_pitches)
     tonality_offset, tonality_label = key_info
     if tonality_label == "C":
@@ -779,27 +809,21 @@ def midi_to_choir_text(mid_path: Path) -> str:
 
     numerator, denominator = time_sig or (4, 4)
     beats_per_bar = Fraction(numerator, 1)
-    beat_factor = Fraction(4, denominator)
+    # MIDI tempo is quarter notes per minute. The editor counts denominator units.
+    beat_factor = Fraction(denominator, 4)
 
-    bpm = 120
-    if tempo:
-        bpm = int(round(60_000_000 / tempo))
+    bpm = max(1, round(60_000_000 / (tempo or 500_000) * beat_factor))
 
     instruments = get_all_instruments()
 
     parts: list[tuple[str, list[NoteEvent]]] = []
     total_beats = Fraction(0)
 
-    try:
-        from src.instruments.instrument_registry import can_play_note, can_play_chord
-    except ImportError:
-        can_play_note = can_play_chord = None
-
     for ch, items in sorted(notes_by_channel.items(), key=lambda x: x[0]):
         is_drum = ch == 9
         program = program_by_channel.get(ch, 0)
         inst = _program_to_instrument(program, is_drum)
-        if inst not in instruments:
+        if not is_drum and inst not in instruments:
             inst = "grand_piano"
         events: list[NoteEvent] = []
         start_map: dict[int, list[tuple[int, int]]] = defaultdict(list)
@@ -810,23 +834,21 @@ def midi_to_choir_text(mid_path: Path) -> str:
             for end, midi in entries:
                 durations[end - start].append(midi)
             for dur_ticks, midis in durations.items():
-                start_beat = _quantize_position((start / ticks_per_beat) * beat_factor)
-                dur_beat = _quantize_duration(Fraction(dur_ticks, ticks_per_beat) * beat_factor)
+                start_beat = _quantize_position(Fraction(start, ticks_per_beat) * beat_factor)
+                if is_drum:
+                    dur_beat = int(start_beat) + 1 - start_beat
+                else:
+                    dur_beat = _quantize_duration(Fraction(dur_ticks, ticks_per_beat) * beat_factor)
                 if dur_beat <= 0:
                     continue
                 events.append(NoteEvent(start_beat=start_beat, duration=dur_beat, midis=midis))
                 end_beat = start_beat + dur_beat
                 if end_beat > total_beats:
                     total_beats = end_beat
-        if events and can_play_note and can_play_chord:
-            for ev in events:
-                if len(ev.midis) == 1:
-                    if not can_play_note(inst, ev.midis[0]):
-                        inst = "grand_piano"
-                        break
-                elif not can_play_chord(inst, ev.midis):
-                    inst = "grand_piano"
-                    break
+        if events and not is_drum:
+            recorded = inst == "guitar" and guitar_bank_available(inst)
+            if any(not can_play_chord(inst, ev.midis, recorded=recorded) for ev in events):
+                inst = "grand_piano"
         if events:
             parts.append((inst, events))
 
@@ -839,6 +861,9 @@ def midi_to_choir_text(mid_path: Path) -> str:
 
     lines: list[tuple[str, list[str]]] = []
     for inst, events in parts:
+        if inst == "drums":
+            lines.append(("& [drums]", _drum_line(events, numerator, total_beats)))
+            continue
         voices = _assign_voices(events)
         for voice in voices:
             line = _build_line(voice, beats_per_bar, tonality_offset, total_beats)
@@ -847,7 +872,9 @@ def midi_to_choir_text(mid_path: Path) -> str:
             lines.append((prefix, tokens))
 
     if lines:
-        bodies = _drop_empty_bars([tokens for _, tokens in lines])
+        bodies = [tokens for _, tokens in lines]
+        if 9 not in notes_by_channel:
+            bodies = _drop_empty_bars(bodies)
         bodies = _fix_bar_durations(bodies, beats_per_bar)
         bodies = [_merge_consecutive_tuplets(b) for b in bodies]
         lines = [(prefix, body) for (prefix, _), body in zip(lines, bodies) if body]
@@ -856,7 +883,7 @@ def midi_to_choir_text(mid_path: Path) -> str:
     multi = len(lines) > 1
     for prefix, tokens in lines:
         body = " ".join(tokens)
-        if multi:
+        if multi or prefix != "& [grand_piano]":
             output_lines.append(f"{prefix} {body}")
         else:
             output_lines.append(body)

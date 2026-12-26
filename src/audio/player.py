@@ -98,6 +98,8 @@ class Player:
         """Preserve source channels for the mixer. Classic samples keep their old waveform."""
         lib_path = get_instrument_path_for_note(instrument, midi, chord_midis)
         if not lib_path:
+            if instrument == "drums" or instrument.startswith("guitar_string_"):
+                return None
             lib_path = get_default_sound_path()
         cache_key = (lib_path, midi)
         cache = self._stereo_cache if stereo else self._cache
@@ -288,6 +290,12 @@ class Player:
         # 联动混音不含编辑器演唱的声部，不能复用或写入整曲音频缓存。
         if cache and not live_plan:
             version = voice_cache_version(voices)
+            if any(inst == "drums" or inst.startswith("guitar_string_")
+                   for group in parsed.section_part_instruments for inst in group.values()):
+                version += "|kit-v2"
+            if not parsed.mix.legacy:
+                from src.audio.guitar import cache_version
+                version += cache_version(parsed)
             if accompaniment_gain != 1.0:
                 version += f"|backing={accompaniment_gain}"
             ck = cache_key_play(score_text, self._sound_library_path, self.sample_rate, version)

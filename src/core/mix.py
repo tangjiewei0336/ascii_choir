@@ -10,17 +10,19 @@ import re
 
 PRESETS = ("c", "b", "classic")
 STYLES = ("auto", "gentle", "bright", "intense", "plain")
+GUITAR_SOURCES = ("shiny", "original")
+GUITARS = ("guitar", "guitar_electric")
 # User-facing units: dB, percent or milliseconds. The GUI uses these same limits.
 LIMITS = {
     "gain": (-48, 12), "pan": (-100, 100), "width": (0, 150),
     "low": (-12, 12), "mid": (-12, 12), "high": (-12, 12),
     "send": (0, 50), "comp": (0, 100),
     "attack": (0, 150), "release": (0, 1500), "humanize": (0, 100),
-    "strum": (0, 12), "drive": (0, 100), "tone": (-6, 6),
+    "strum": (0, 12), "drive": (0, 100), "tone": (-6, 6), "palm": (0, 100),
     "kick": (-18, 18), "snare": (-18, 18), "cymbal": (-18, 18), "tom": (-18, 18),
-    "body": (0, 100), "expression": (0, 100), "sustain": (0, 100),
+    "perc": (-18, 18), "body": (0, 100), "expression": (0, 100), "sustain": (0, 100),
 }
-_KEYS = (*LIMITS, "style", "mute", "solo")
+_KEYS = (*LIMITS, "style", "guitar", "mute", "solo")
 Value = float | str | bool
 DIRECTIVE = re.compile(
     r"(?:^|(?<=\A\ufeff))[ \t]*//[ \t]*@(?:mixer|mix)(?=[ \t\r\n]|\Z)[^\r\n]*(?:\r?\n|\Z)",
@@ -54,6 +56,9 @@ class TrackMix:
     style: str = "auto"
     mute: bool = False
     solo: bool = False
+    guitar: str = "original"
+    palm: float = 0
+    perc: float = 0
 
 
 @dataclass(frozen=True)
@@ -76,7 +81,10 @@ class MixSettings:
             )
         )
 
-    def resolve(self, part: int, instrument: str, peers: list[int]) -> TrackMix:
+    def guitar_source(self, part: int) -> str:
+        return self.tracks.get(part, {}).get("guitar", "shiny" if self.preset == "c" else "original")
+
+    def resolve(self, part: int, instrument: str, peers: list[int], *, guitar_available=True) -> TrackMix:
         """Place tracks relative to peers of the same type, not fixed track numbers."""
         rank = peers.index(part) if part in peers else 0
         paired = len(peers) > 1
@@ -110,7 +118,17 @@ class MixSettings:
         else:
             base = TrackMix(send=13, release=46, humanize=18,
                             strum=2.2 if instrument == "guitar" and self.preset == "c" else 0)
-        return replace(base, **self.tracks.get(part, {}))
+        overrides = self.tracks.get(part, {})
+        if instrument in GUITARS and not guitar_available:
+            overrides = dict(overrides, guitar="original")
+        elif instrument in GUITARS and self.guitar_source(part) == "shiny":
+            if instrument == "guitar":
+                base = replace(base, guitar="shiny", strum=6., release=245, attack=1.1,
+                               comp=28, humanize=52, send=17, tone=-1.2)
+            elif instrument == "guitar_electric":
+                base = replace(base, guitar="shiny", strum=4.5, release=112, attack=1.25, humanize=65,
+                               send=19, comp=45, drive=63, tone=-2.6)
+        return replace(base, **overrides)
 
 
 def track_roles(score) -> dict[str, list[int]]:
@@ -138,6 +156,10 @@ def _value(key: str, raw: str) -> Value:
     if key in ("mute", "solo") and raw in ("0", "1", "false", "true"):
         return raw in ("true", "1")
     if key == "style" and raw in STYLES:
+        return raw
+    if key == "guitar":
+        if raw not in GUITAR_SOURCES:
+            raise ValueError("guitar 可选 shiny 或 original")
         return raw
     if key in LIMITS:
         lo, hi = LIMITS[key]

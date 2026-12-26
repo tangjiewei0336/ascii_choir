@@ -1210,10 +1210,48 @@ class App:
         """打开乐器面板对话框"""
         try:
             from src.instruments.instrument_dialog import show_instrument_dialog
-            insert_cb = lambda s: self.text.insert(tk.INSERT, s)
+            from src.utils.bar_utils import drum_octave_offset
+
+            def drum_offset():
+                sheet = self._measure_editor
+                if not sheet:
+                    return drum_octave_offset(self.text.get("1.0", tk.INSERT))
+                row = sheet.rows.get(sheet.part)
+                if not row or not row.original:
+                    return 0
+                entry = row.entry
+                end = entry.index("sel.first" if entry.selection_present() else tk.INSERT)
+                return sheet.book.drum_offset(sheet.number, sheet.part, entry.get()[:end])
+
+            def insert_cb(value):
+                sheet = self._measure_editor
+                if sheet and not value.startswith("["):
+                    row = sheet.rows.get(sheet.part)
+                    if not row or not row.original:
+                        return
+                    entry = row.entry
+                    if entry.selection_present():
+                        entry.delete("sel.first", "sel.last")
+                    entry.insert(tk.INSERT, value)
+                    entry.xview(tk.INSERT)
+                else:
+                    self.text.insert(tk.INSERT, value)
+
             content = self.text.get("1.0", tk.END)
             tonality = get_tonality_offset(content)
-            show_instrument_dialog(self.root, insert_callback=insert_cb, tonality_offset=tonality)
+            try:
+                if self._measure_editor:
+                    book, part = self._measure_editor.book, self._measure_editor.part
+                else:
+                    book = self._editor_book()
+                    _number, part = book.at(len(self.text.get("1.0", "insert")))
+                mix = book.score.mix
+            except (ValueError, ParseError, OSError):
+                # The instrument palette must also work midway through typing a bar.
+                mix, part = None, 0
+            show_instrument_dialog(self.root, insert_callback=insert_cb, tonality_offset=tonality,
+                                   mix=mix, part=part, audition_drum=self._audition_drum,
+                                   drum_offset=drum_offset)
         except ImportError as e:
             import traceback
             show_error_detail(self.root, _("错误"), _("无法加载乐器面板: {e}").format(e=e), traceback.format_exc())

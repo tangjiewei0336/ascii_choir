@@ -308,7 +308,9 @@ def _check_instrument_range(score: ParsedScore, text: str) -> list[Diagnostic]:
     """检查各声部音符是否在指定乐器音域内。超出则报错。"""
     diags: list[Diagnostic] = []
     try:
-        from src.instruments.instrument_registry import can_play_note, can_play_chord, midi_to_note_name
+        from src.instruments.instrument_registry import (
+            can_play_note, can_play_chord, guitar_bank_available, midi_to_note_name,
+        )
     except ImportError:
         return diags
 
@@ -335,6 +337,7 @@ def _check_instrument_range(score: ParsedScore, text: str) -> list[Diagnostic]:
     if pos < len(text) and text[pos:].strip():
         blocks.append((pos, text[pos:].strip()))
 
+    has_recordings = None
     for sec_idx, section in enumerate(sections):
         part_instruments = (
             section_part_instruments[sec_idx]
@@ -345,11 +348,27 @@ def _check_instrument_range(score: ParsedScore, text: str) -> list[Diagnostic]:
 
         for part_idx, part in enumerate(section):
             instrument = part_instruments.get(part_idx, "grand_piano")
+            recorded = instrument == "guitar" and score.mix.guitar_source(part_idx) == "shiny"
+            if recorded and has_recordings is None:
+                has_recordings = guitar_bank_available("guitar")
 
-            for bar in part.bars:
+            for bar_index, bar in enumerate(part.bars):
                 for ev in bar.events:
+                    if instrument == "drums" and isinstance(ev, (NoteEvent, ChordEvent)):
+                        midis = [ev.midi] if isinstance(ev, NoteEvent) else ev.midis
+                        missing = [m for m in midis if not can_play_note(instrument, m)]
+                        if missing:
+                            # Resolve the exact drum bar only for a diagnostic.
+                            from src.utils.bar_utils import score_ranges
+                            start, end = score_ranges(score, text).get(
+                                (sec_idx, part_idx, bar_index), (section_pos, section_pos + 1))
+                            line, col = _pos_to_line_col(text, start)
+                            keys = ", ".join(map(str, missing))
+                            return [Diagnostic(line, col, f"[drums] 缺少鼓件 MIDI {keys} 的采样，请检查鼓谱图例或音色库。",
+                                               "error", start, end)]
+                        continue
                     if isinstance(ev, NoteEvent):
-                        if not can_play_note(instrument, ev.midi):
+                        if not can_play_note(instrument, ev.midi, recorded=recorded and has_recordings):
                             note_name = midi_to_note_name(ev.midi)
                             line, col = _pos_to_line_col(text, section_pos)
                             diags.append(Diagnostic(
@@ -361,7 +380,7 @@ def _check_instrument_range(score: ParsedScore, text: str) -> list[Diagnostic]:
                             ))
                             return diags  # 先报第一个错误，避免刷屏
                     elif isinstance(ev, ChordEvent):
-                        if not can_play_chord(instrument, ev.midis):
+                        if not can_play_chord(instrument, ev.midis, recorded=recorded and has_recordings):
                             note_names = " ".join(midi_to_note_name(m) for m in ev.midis)
                             line, col = _pos_to_line_col(text, section_pos)
                             diags.append(Diagnostic(

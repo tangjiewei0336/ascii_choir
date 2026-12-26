@@ -5,44 +5,9 @@ from typing import NamedTuple
 
 from PIL import Image, ImageDraw, ImageFont
 
+from src.instruments.drum_kit import KIT, Key
 from src.utils.i18n import _
 
-
-class Key(NamedTuple):
-    step: int  # half-spaces down from the top line
-    shape: str
-    name: str
-    short: str
-
-
-# These are the MIDI keys in the bundled kit. Position determines the drum,
-# notehead shape distinguishes cymbals and alternate strokes on the same line.
-KIT = {
-    36: Key(7, "oval", "底鼓", "BD"),
-    35: Key(8, "oval", "底鼓 2", "BD2"),
-    38: Key(3, "oval", "军鼓", "SD"),
-    40: Key(3, "ring", "电军鼓", "ES"),
-    37: Key(3, "cross", "敲边", "Rim"),
-    42: Key(-1, "cross", "闭镲", "HH"),
-    46: Key(-1, "open", "开镲", "OH"),
-    44: Key(9, "cross", "脚踩镲", "Ped"),
-    49: Key(-2, "cross", "吊镲", "Cr1"),
-    57: Key(-2, "diamond", "吊镲 2", "Cr2"),
-    51: Key(0, "cross", "叮叮镲", "Rd"),
-    59: Key(1, "cross", "叮叮镲 2", "Rd2"),
-    53: Key(0, "diamond", "镲帽", "Bell"),
-    52: Key(-2, "triangle", "中国镲", "Ch"),
-    55: Key(-1, "diamond", "水镲", "Sp"),
-    50: Key(0, "oval", "高嗵鼓", "T1"),
-    48: Key(1, "oval", "中高嗵鼓", "T2"),
-    47: Key(2, "oval", "中嗵鼓", "T3"),
-    45: Key(4, "oval", "低嗵鼓", "T4"),
-    43: Key(5, "oval", "高落地嗵", "FT1"),
-    41: Key(6, "oval", "落地嗵", "FT"),
-    39: Key(3, "triangle", "拍手", "Clp"),
-    31: Key(4, "cross", "击棒", "Stk"),
-    28: Key(4, "diamond", "拍击", "Slp"),
-}
 _RESAMPLE = getattr(Image, "Resampling", Image).LANCZOS
 
 

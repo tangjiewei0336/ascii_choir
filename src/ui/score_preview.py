@@ -9,7 +9,7 @@ from PIL import ImageTk
 from src.core.parser import ParsedScore, parse
 from src.core.preprocessor import expand_imports
 from src.instruments.instrument_dialog import INSTRUMENT_DISPLAY_NAMES
-from src.instruments.instrument_registry import midi_to_simplified_notation
+from src.instruments.instrument_registry import can_play_note, midi_to_simplified_notation
 from src.ui import studio_theme as studio
 from src.ui.measure_editor import _voice_name
 from src.utils import drum_notation as drums
@@ -144,7 +144,7 @@ class DrumLegend(tk.Toplevel):
             midi = target(event)
             if midi is None:
                 return
-            if midi not in drums.KIT:
+            if not can_play_note("drums", midi):
                 caption.configure(text=_("没有对应的鼓采样。"))
             elif audition(midi_to_simplified_notation(midi)):
                 caption.configure(text=hint + "  ·  " + drums.label(midi))

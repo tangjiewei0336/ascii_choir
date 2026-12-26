@@ -24,7 +24,8 @@ def test_every_bundled_drum_has_a_distinct_glyph_in_both_themes():
         glyphs = {drums.legend_symbol(m, 7, paper=paper).tobytes() for m in drums.KIT}
         assert len(glyphs) == len(drums.KIT)
     assert drums.ordered([42, 61, 36, 42]) == [36, 42, 61]
-    assert drums.label(61) == "MIDI 61"
+    assert drums.key(61).short == "BL"
+    assert drums.label(82) == "MIDI 82"
     for midi in drums.KIT:
         token = midi_to_simplified_notation(midi)
         drum = parse(f"& [drums]|{token}---|")

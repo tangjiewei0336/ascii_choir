@@ -87,9 +87,46 @@ def compress(x, rate, amount, threshold, makeup=2., window=.07, release=.11, lim
     return x * expand(gain(makeup * min(1., amount/25.) - reduction), len(x), step)
 
 
-def guitar_bus(x, rate, settings, fast):
+def acoustic_body(x, rate, tone):
+    """The microphone track already contains the soundboard and pick noise."""
+    x = filt(x, rate, 68)
+    x = bell(x, rate, 285, .87, -1.5)
+    x = bell(x, rate, 2350, .76, tone - 1.8)
+    return filt(x, rate, 8700, "lowpass")
+
+
+def _pickup_amp(x, rate, drive, pedal):
+    """One nonlinear stage for all strings, then a measured speaker response."""
+    from src.audio.guitar import cabinet
+
+    x = filt(x, rate, 87)
+    x = bell(x, rate, 225, .82, -2.6)
+    x = bell(x, rate, 3250, .9, -2.2)
+    # The score pedal feeds the amp. Smooth its transitions rather than
+    # hard-clipping each voice before it reaches the common input.
+    active = pedal.any()
+    if drive or active:
+        boost = 23 * (drive / 100) ** 2
+        if active:
+            stepped = ndimage.uniform_filter1d(pedal, 5, mode="nearest")
+            # More travel in the useful clean-to-crunch part of the control.
+            boost += expand(stepped * (53. - 17. * stepped), len(x), max(1, round(rate / 400)))
+        g = gain(boost)
+        y = signal.resample_poly(x * g, 2, 1, axis=0)
+        bias = .065
+        y = np.tanh(y + bias) - np.float32(np.tanh(bias))
+        x = signal.resample_poly(y, 1, 2, axis=0)[:len(x)] * (.092 + .908 / g)
+    ir = cabinet(rate)
+    if ir is not None:
+        x = signal.oaconvolve(x, ir[:, None], axes=0)[:len(x)]
+    return filt(x, rate, 5800, "lowpass")
+
+
+def guitar_bus(x, rate, settings, fast, pedal=None):
     """One amp per guitar, after summing the strings. Preserve fast pick attacks."""
-    if settings.drive:
+    if pedal is not None:
+        x = _pickup_amp(x, rate, settings.drive, pedal)
+    elif settings.drive:
         x = filt(x, rate, 79)
         x = bell(bell(x, rate, 235, 1.15, -1.95), rate, 425, 1.1, -.8)
         y = signal.resample_poly(x, 2, 1, axis=0)

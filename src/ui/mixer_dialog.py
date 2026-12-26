@@ -7,8 +7,9 @@ import tkinter as tk
 from tkinter import ttk
 
 from src.audio.mix_preview import Preview, preview_mix
-from src.core.mix import LIMITS, PRESETS, STYLES, MixSettings, track_roles
+from src.core.mix import GUITARS, GUITAR_SOURCES, LIMITS, PRESETS, STYLES, MixSettings, track_roles
 from src.instruments.instrument_dialog import INSTRUMENT_DISPLAY_NAMES
+from src.instruments.instrument_registry import guitar_bank_available
 from src.ui import studio_theme as style
 from src.ui.mix_spectrum import SpectrumPanel
 from src.ui.phrase_curve import PhraseCurve
@@ -21,13 +22,15 @@ _FIELDS = {
     "low": ("低频 150 Hz", "dB"), "mid": ("中频 1 kHz", "dB"), "high": ("高频 6 kHz", "dB"),
     "attack": ("起音", "ms"), "release": ("尾音", "ms"), "humanize": ("力度变化", "%"),
     "strum": ("和弦错落", "ms"), "drive": ("音箱驱动", "%"), "tone": ("拨弦亮度", "dB"),
+    "palm": ("掌根闷音", "%"),
     "body": ("低音补强", "%"), "kick": ("底鼓", "dB"), "snare": ("军鼓", "dB"),
     "cymbal": ("镲片", "dB"), "tom": ("通鼓", "dB"), "expression": ("演唱表现力", "%"),
     "sustain": ("长音保持", "%"),
+    "perc": ("其他打击乐", "dB"),
 }
 
 
-def _performance(roles):
+def _performance(roles, guitar_source=None):
     if roles == {"vocal"}:
         return ["expression"]
     fields = ["attack", "release", "humanize"]
@@ -35,12 +38,16 @@ def _performance(roles):
         fields.append("strum")
     if "guitar_electric" in roles:
         fields += ["drive", "tone"]
+    elif "guitar" in roles and guitar_source == "shiny":
+        fields.append("tone")
+    if guitar_source == "shiny":
+        fields.append("palm")
     if "bass_electric" in roles:
         fields.append("body")
     if roles & {"guitar_electric", "bass_electric"}:
         fields.append("sustain")
     if "drums" in roles:
-        fields += ["kick", "snare", "cymbal", "tom"]
+        fields += ["kick", "snare", "cymbal", "tom", "perc"]
     if "vocal" in roles:
         fields.append("expression")
     return fields
@@ -184,9 +191,10 @@ class MixerDialog(tk.Toplevel):
 
     def _settings(self, part, mix=None, field=None):
         roles = self._roles(part)
-        special = {"drive": "guitar_electric", "tone": "guitar_electric",
+        guitar_role = "guitar_electric" if "guitar_electric" in roles else "guitar"
+        special = {"drive": "guitar_electric", "tone": guitar_role, "guitar": guitar_role,
                    "expression": "vocal", "body": "bass_electric", "style": "vocal",
-                   "kick": "drums", "snare": "drums", "cymbal": "drums", "tom": "drums"}
+                   "kick": "drums", "snare": "drums", "cymbal": "drums", "tom": "drums", "perc": "drums"}
         role = special.get(field, "vocal" if "vocal" in roles else sorted(roles)[0])
         return (mix or self.draft).resolve(part, role, self.roles.get(role, []))
 
@@ -216,13 +224,24 @@ class MixerDialog(tk.Toplevel):
         self.solo.set(opt.solo)
         self._controls.clear()
         self._build_fields(self.mix_tab, _MIX)
-        self._build_fields(self.play_tab, _performance(self._roles(part)))
+        roles = self._roles(part)
+        source = self._settings(part, field="guitar").guitar if roles.intersection(GUITARS) else None
+        self._build_fields(self.play_tab, _performance(roles, source), source)
         self._invalidate()
 
-    def _build_fields(self, page, fields):
+    def _build_fields(self, page, fields, guitar_source=None):
         p = self.theme.px
         for widget in page.winfo_children():
             widget.destroy()
+        if guitar_source:
+            sources = ttk.Frame(page)
+            sources.pack(fill="x", pady=p(7))
+            ttk.Label(sources, text=_("吉他音源")).pack(side="left")
+            box = ttk.Combobox(sources, values=(_("实录 · Shinyguitar"), _("原版吉他")),
+                               state="readonly", font=self.theme.ui, width=24)
+            box.pack(side="left", padx=p(14))
+            box.current(GUITAR_SOURCES.index(guitar_source))
+            box.bind("<<ComboboxSelected>>", self._guitar_changed)
         vocal = "expression" in fields
         if vocal:
             modes = ttk.Frame(page)
@@ -241,6 +260,9 @@ class MixerDialog(tk.Toplevel):
             hint = _("经典预设清空全部单轨调整后使用原始单声道引擎。")
         else:
             hint = _("双击参数名恢复预设值。切换预设会保留已修改的参数。")
+        if guitar_source == "shiny" and any(
+                not guitar_bank_available(inst) for inst in self._roles(self.part).intersection(GUITARS)):
+            hint = _("未找到完整的实录音源，缺少录音的吉他将使用原版。请检查 sound_library/shinyguitar。")
         info = ttk.Label(page, text=hint, style="Small.TLabel", wraplength=p(460))
         info.pack(side="bottom", anchor="w", fill="x", pady=(p(4), 0))
         info.bind("<Configure>", lambda e: info.configure(wraplength=max(p(220), e.width-p(2))))
@@ -355,11 +377,23 @@ class MixerDialog(tk.Toplevel):
     def _commit(self):
         return all(self._input(key) for key in self._controls)
 
+    def _guitar_changed(self, event):
+        if not self._commit():
+            event.widget.current(GUITAR_SOURCES.index(self._settings(self.part, field="guitar").guitar))
+            return
+        self._set("guitar", GUITAR_SOURCES[event.widget.current()])
+        self._refresh()
+
+    def _default(self, key):
+        # A guitar source also selects its attack, release and amp defaults.
+        row = self.draft.tracks.get(self.part, {})
+        source = {self.part: {"guitar": row["guitar"]}} if "guitar" in row and key != "guitar" else {}
+        return getattr(self._settings(self.part, MixSettings(self.draft.preset, source), key), key)
+
     def _set(self, key, value):
-        base = self._settings(self.part, MixSettings(self.draft.preset), key)
         changes = dict(self.draft.tracks)
         row = changes[self.part] = dict(changes.get(self.part, {}))
-        if value == getattr(base, key):
+        if value == self._default(key):
             row.pop(key, None)
         else:
             row[key] = value
@@ -375,8 +409,7 @@ class MixerDialog(tk.Toplevel):
         self._invalidate()
 
     def _reset_one(self, key):
-        base = self._settings(self.part, MixSettings(self.draft.preset), key)
-        self._update_control(key, getattr(base, key))
+        self._update_control(key, self._default(key))
 
     def _reset(self):
         self.draft = replace(self.draft, tracks={p: v for p, v in self.draft.tracks.items() if p != self.part})

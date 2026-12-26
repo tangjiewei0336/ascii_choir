@@ -392,10 +392,12 @@ pyinstaller ascii_choir.spec
 - 指定歌手会替换这个声部原来的乐器声。只想标词可写 `\lyrics{春/夏/秋/冬}`，也可用 `\lyrics{高/音}{0}{}{1}{60}` 只标第二音。
 
 ### 音色与乐器
-行首 `[cello]`、`[guitar]`、`[drums]` 等指定该声部乐器。鼓声部 `[drums]` 使用 GM 打击乐映射，鼓声库需先运行 `sound_library/build_drums.py` 从原始素材生成。
+行首 `[cello]`、`[guitar]`、`[drums]` 等指定该声部乐器。项目自带 [GM 打击乐](https://www.cs.cmu.edu/~music/cmp/archives/cmsip/readings/GMSpecs_PercMap.htm) 35–81 和扩展鼓件 28、31，共 49 个鼓件，可离线播放。采样来源与重建方法见[鼓组音色库](sound_library/drums/README.md)。
 
-#### 电吉他失真度
-`[distortion:N]` 或 `[drive:N]`（N 为 0–100）控制电吉他/电贝司的合成失真度。0 为原声，100 为最大失真。仅对 `[guitar_electric]`、`[bass_electric]` 生效。
+#### 吉他音源和失真度
+默认的 C 预设在 `[guitar]` 和 `[guitar_electric]` 上分别使用 Shinyguitar 的话筒和拾音器录音。音色库随项目提供，离线可用。在「混音 → 演奏」里可以切换音源，调整掌根闷音、扫弦间隔和拨弦亮度。B 和经典预设默认沿用原版。详见[吉他演奏设置](docs/MIXER.md#吉他演奏)和[录音及箱体来源](sound_library/shinyguitar/README.md)。
+
+`[distortion:N]` 或 `[drive:N]`（N 为 0–100）控制电吉他和电贝司的额外失真。实录电吉他的各根弦一起送入音箱。需要清音时，将谱面的失真和本轨的「音箱驱动」都调至 0。
 
 ```text
 & [guitar_electric][distortion:50]|1 2 3 4|   # 50% 失真
@@ -408,34 +410,61 @@ pyinstaller ascii_choir.spec
 
 实时预览、A4 打印谱和长图都会把 `[drums]` 声部画成五线鼓谱。底鼓、军鼓和嗵鼓用不同高度的椭圆符头，闭镲用叉号，开镲在叉号上方加小圈。用 `/` 同时敲响的鼓件共用符干。点击预览左侧的鼓声部名可查看该声部的符号、输入写法和 MIDI 编号，点击图例中的鼓件可试听单个采样。也可以从“音轨 → 鼓谱图例”查看全曲用到的鼓件。导出时图例随谱显示。
 
-| MIDI | 名称 | 简谱（tonality 0） |
-|------|------|-------------------|
-| 28 | Slap（鼓棒） | ...3 |
-| 31 | Sticks（鼓棒） | ...5 |
-| 35 | Acoustic Bass Drum | ...7 |
-| 36 | Bass Drum 1 | ..1 |
-| 37 | Side Stick（鼓棒敲边） | ..#1 |
-| 38 | Acoustic Snare | ..2 |
-| 39 | Hand Clap | ..#2 |
-| 40 | Electric Snare | ..3 |
-| 41 | Low Floor Tom | ..4 |
-| 42 | Closed Hi-Hat | ..#4 |
-| 43 | High Floor Tom | ..5 |
-| 44 | Pedal Hi-Hat | ..#5 |
-| 45 | Low Tom | ..6 |
-| 46 | Open Hi-Hat | ..#6 |
-| 47 | Low-Mid Tom | ..7 |
-| 48 | Hi-Mid Tom | .1 |
-| 49 | Crash Cymbal 1 | .#1 |
-| 50 | High Tom | .2 |
-| 51 | Ride Cymbal 1 | .#2 |
-| 52 | Chinese Cymbal | .3 |
-| 53 | Ride Bell | .4 |
-| 55 | Splash Cymbal | .5 |
-| 57 | Crash Cymbal 2 | .6 |
-| 59 | Ride Cymbal 2 | .7 |
+在「乐器面板」选择鼓，切换「架子鼓」或「扩展打击乐」。点按钮可以试听并插入，勾选「仅试听」可避免改动乐谱。面板和下表列出的是未标记八度时的写法。
 
-鼓声部**不受 `\tonality` 控制**，始终按 C 大调映射。更改预览或导出选项不会改动原谱和播放音色。
+鼓声部忽略 `\tonality`，仍然遵守八度标记。例如底鼓 36 可以写成 `[drums]|..1---|`，也可以写成 `[drums][15vb]|1---|`。从面板插入时会按光标处的八度自动换算。MIDI 文件的第 10 通道按起音导入，导出也使用第 10 通道。未知鼓号会在校验时显示缺少的 MIDI 编号。
+
+| MIDI | 面板名称 | 英文名称 | 简谱 |
+|------|----------|----------|------|
+| 28 | 拍击 | Slap | `...3` |
+| 31 | 击棒 | Sticks | `...5` |
+| 35 | 底鼓 2 | Acoustic Bass Drum | `...7` |
+| 36 | 底鼓 | Bass Drum 1 | `..1` |
+| 37 | 敲边 | Side Stick | `..#1` |
+| 38 | 军鼓 | Acoustic Snare | `..2` |
+| 39 | 拍手 | Hand Clap | `..#2` |
+| 40 | 电军鼓 | Electric Snare | `..3` |
+| 41 | 落地嗵 | Low Floor Tom | `..4` |
+| 42 | 闭镲 | Closed Hi-Hat | `..#4` |
+| 43 | 高落地嗵 | High Floor Tom | `..5` |
+| 44 | 脚踩镲 | Pedal Hi-Hat | `..#5` |
+| 45 | 低嗵鼓 | Low Tom | `..6` |
+| 46 | 开镲 | Open Hi-Hat | `..#6` |
+| 47 | 中嗵鼓 | Low-Mid Tom | `..7` |
+| 48 | 中高嗵鼓 | Hi-Mid Tom | `.1` |
+| 49 | 吊镲 | Crash Cymbal 1 | `.#1` |
+| 50 | 高嗵鼓 | High Tom | `.2` |
+| 51 | 叮叮镲 | Ride Cymbal 1 | `.#2` |
+| 52 | 中国镲 | Chinese Cymbal | `.3` |
+| 53 | 镲帽 | Ride Bell | `.4` |
+| 54 | 铃鼓 | Tambourine | `.#4` |
+| 55 | 水镲 | Splash Cymbal | `.5` |
+| 56 | 牛铃 | Cowbell | `.#5` |
+| 57 | 吊镲 2 | Crash Cymbal 2 | `.6` |
+| 58 | 颤击器 | Vibraslap | `.#6` |
+| 59 | 叮叮镲 2 | Ride Cymbal 2 | `.7` |
+| 60 | 高邦戈鼓 | High bongo | `1` |
+| 61 | 低邦戈鼓 | Low bongo | `#1` |
+| 62 | 高康加鼓闷音 | Mute high conga | `2` |
+| 63 | 高康加鼓开音 | Open high conga | `#2` |
+| 64 | 低康加鼓 | Low conga | `3` |
+| 65 | 高廷巴鼓 | High timbale | `4` |
+| 66 | 低廷巴鼓 | Low timbale | `#4` |
+| 67 | 高阿戈戈铃 | High agogo | `5` |
+| 68 | 低阿戈戈铃 | Low agogo | `#5` |
+| 69 | 卡巴萨 | Cabasa | `6` |
+| 70 | 沙锤 | Maracas | `#6` |
+| 71 | 短哨 | Short whistle | `7` |
+| 72 | 长哨 | Long whistle | `1.` |
+| 73 | 短刮瓜 | Short guiro | `#1.` |
+| 74 | 长刮瓜 | Long guiro | `2.` |
+| 75 | 响棒 | Claves | `#2.` |
+| 76 | 高木鱼 | High wood block | `3.` |
+| 77 | 低木鱼 | Low wood block | `4.` |
+| 78 | 库伊卡鼓闷音 | Mute cuica | `#4.` |
+| 79 | 库伊卡鼓开音 | Open cuica | `5.` |
+| 80 | 三角铁闷音 | Mute triangle | `#5.` |
+| 81 | 三角铁开音 | Open triangle | `6.` |
 
 ### 导入文件（\import）
 `\import{文件名}` 在播放前会被自动展开为对应文件的内容，用于模块化组织简谱。
